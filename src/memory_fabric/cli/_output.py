@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from memory_fabric.contracts import MigrateResult
+if TYPE_CHECKING:
+    from memory_fabric.contracts import MigrateResult
 
 
 def _print_migrate_plan(result: MigrateResult) -> None:

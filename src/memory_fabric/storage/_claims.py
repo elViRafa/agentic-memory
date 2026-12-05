@@ -29,14 +29,14 @@ _GENERIC_IDENT_FRAC = 0.25
 _SAME_TOPIC_JACCARD = 0.25
 _NUMERIC_BUCKET_CAP = 32
 _POLARITY_POSTING_CAP = 24
-# Decimals allow 1 or 2 fractional digits (0.46 / 0,46). Longer comma groups
-# like ``147,163`` are two integers (line cites), not one decimal.
-_NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,]\d{1,2})?(?!\d)")
+# Keep decimal quantities whole. Adjacent digits and separators can instead
+# be part of a version, a grouped integer, or a path identifier.
+_NUMBER_TOKEN_RE = re.compile(r"(?<!\w)(?<!\w-)(?<!\d[.,])\d+(?:[.,]\d{1,2})?(?!\d|[.,]\d)")
 _HEX_RE = re.compile(r"^[0-9a-f]{7,}$", re.IGNORECASE)
 _YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 _UNIT_RE = re.compile(
-    r"^(?:%|ms|s|sec|secs|second|seconds|min|mins|minute|minutes|"
-    r"h|hr|hrs|hour|hours|gb|gib|mb|mib|kb|kib|b|bytes)$",
+    r"^\s*(%|(?:ms|s|sec|secs|second|seconds|min|mins|minute|minutes|"
+    r"h|hr|hrs|hour|hours|gb|gib|mb|mib|kb|kib|bytes|(?<=\s)b)\b)",
     re.IGNORECASE,
 )
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -392,9 +392,17 @@ def _extract_quantities(text: str) -> list[_Quantity]:
         raw = match.group(0)
         if _YEAR_RE.fullmatch(raw) or _HEX_RE.fullmatch(raw):
             continue
-        # Map the match onto the tokenized stream to find the head.
+        after = text[match.end() :]
+        unit_match = _UNIT_RE.match(after)
+        unit = unit_match[1].casefold() if unit_match else ""
+        quantity = raw.replace(",", ".")
+        if not unit and ("." not in quantity or after[:1].isalpha()):
+            continue
+
+        # A quantity belongs to the nearest label in its own table cell,
+        # parenthetical, or arithmetic operand.
         before = text[: match.start()]
-        before_tokens = tokenize(before)
+        before_tokens = tokenize(re.split(r"[|(/+;]", before)[-1])
         head = ""
         for prev in reversed(before_tokens):
             if prev in _STOP_WORDS or _NUMBER_TOKEN_RE.fullmatch(prev):
@@ -403,17 +411,7 @@ def _extract_quantities(text: str) -> list[_Quantity]:
                 continue
             head = prev
             break
-        if not head:
-            continue
-        after = text[match.end() :]
-        after_tokens = tokenize(after)
-        unit = ""
-        if after_tokens and _UNIT_RE.fullmatch(after_tokens[0]):
-            unit = after_tokens[0].casefold()
-        quantity = raw.replace(",", ".")
-        # Integers with no unit are usually indexes, line cites, or counts — not
-        # decision metrics. Keep decimals (refusal 0.46) and united values (3600 s).
-        if not unit and "." not in quantity:
+        if not head or (head == "python" and not unit):
             continue
         found.append(_Quantity(head=head, quantity=quantity, unit=unit, raw=raw))
     return found

@@ -384,6 +384,11 @@ class IndexBuriedFileTests(unittest.TestCase):
 
 
 class SemanticSearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(
+            mock.patch("memory_fabric.storage.ranking.recency_weight", return_value=1.0)
+        )
+
     def tearDown(self) -> None:
         from memory_fabric.storage.semantic import set_embedder
 
@@ -472,6 +477,36 @@ class SemanticSearchTests(unittest.TestCase):
             self.assertEqual(
                 keyword_search(temp, query), keyword_search(temp, query, semantic=False)
             )
+
+    def test_corrupt_cached_embedding_is_rebuilt(self) -> None:
+        from memory_fabric.storage.index import close_quietly, sync_index
+        from memory_fabric.storage.semantic import set_embedder
+
+        calls: list[int] = []
+
+        def embed(texts: list[str]) -> list[list[float]]:
+            calls.append(len(texts))
+            return [[1.0, 0.0] for _ in texts]
+
+        with (
+            mock.patch.dict(os.environ, {"MEMORY_FABRIC_SEMANTIC": "1"}),
+            tempfile.TemporaryDirectory() as temp,
+        ):
+            _write_store_file(temp, "notes/session", "sessions active")
+            set_embedder(embed, model="fixture-corrupt")
+            query = "sessions"
+            expected = keyword_search(temp, query)
+            conn = sync_index(temp)
+            assert conn is not None
+            try:
+                with conn:
+                    conn.execute("UPDATE embeddings SET vector = X'0000C07F00000000'")
+            finally:
+                close_quietly(conn)
+
+            calls.clear()
+            self.assertEqual(keyword_search(temp, query), expected)
+            self.assertEqual(calls, [1, 1])
 
     def test_paraphrase_hit_with_embedder_and_exact_still_wins(self) -> None:
         from memory_fabric.storage.semantic import set_embedder

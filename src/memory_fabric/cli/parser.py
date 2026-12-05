@@ -3,13 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
+from typing import Any, NoReturn
 
-from memory_fabric.client_hooks import CURSOR_HOOK_ACTIONS
-from memory_fabric.clients import CLIENTS
-from memory_fabric.diary import (
-    LEVELS as DIARY_LEVELS,
-)
 from memory_fabric.version import __version__
 
 
@@ -31,8 +26,37 @@ def _json_flag_parent() -> argparse.ArgumentParser:
     return common
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ai-memory", description="Memory Fabric CLI")
+class _DigestParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise argparse.ArgumentError(None, message)
+
+
+def _is_digest_invocation(argv: list[str]) -> bool:
+    arguments = iter(argv)
+    for argument in arguments:
+        if argument == "digest":
+            return True
+        if argument == "--cwd":
+            next(arguments, None)
+        elif argument not in ("--json", "--debug-llm") and not argument.startswith("--cwd="):
+            return False
+    return False
+
+
+def parse_cli_args(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    if argv == ["--version"] or _is_digest_invocation(argv):
+        parser = build_parser(digest_only=True)
+        try:
+            return parser, parser.parse_args(argv)
+        except argparse.ArgumentError:
+            pass  # The full parser supplies the usual error and usage text.
+    parser = build_parser()
+    return parser, parser.parse_args(argv)
+
+
+def build_parser(*, digest_only: bool = False) -> argparse.ArgumentParser:
+    parser_type = _DigestParser if digest_only else argparse.ArgumentParser
+    parser = parser_type(prog="ai-memory", description="Memory Fabric CLI")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--cwd", default=".", help="Project working directory")
     parser.add_argument("--json", action="store_true", help="Print JSON output")
@@ -50,6 +74,13 @@ def build_parser() -> argparse.ArgumentParser:
     digest_parser = add_command("digest", help="Summarize recent memory as Markdown")
     digest_parser.add_argument("--since", default="7d", help="Day count (7d) or date (YYYY-MM-DD)")
     digest_parser.add_argument("--out", help="Write the Markdown to a file")
+    if digest_only:
+        return parser
+
+    from memory_fabric.client_hooks import CURSOR_HOOK_ACTIONS
+    from memory_fabric.clients import CLIENTS
+    from memory_fabric.diary import LEVELS as DIARY_LEVELS
+
     add_command("view", help="Generate the offline HTML memory viewer")
 
     bootstrap_parser = add_command("bootstrap", help="Draft project steering from repository files")

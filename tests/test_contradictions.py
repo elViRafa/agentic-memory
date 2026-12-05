@@ -337,6 +337,51 @@ class ContradictionLlmTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ContradictionHeuristicUpgradeTests(unittest.TestCase):
+    def test_versions_and_model_identifiers_do_not_become_numeric_claims(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            initialize_memory_fabric(temp)
+            write_memory_store(
+                temp,
+                "tooling/local-runtime",
+                "The local workspace uses Python 3.13 and `memory-fabric[mcp]==1.7.0`.\n"
+                "Sample model: `unsloth/gemma-4-E4B-it`.",
+            )
+            write_memory_store(
+                temp,
+                "tooling/build-runtime",
+                "The build workspace uses Python 3.14 and `mcp==1.30.0`.\n"
+                "Sample model: Gemma 4 12B.",
+            )
+            hits = detect_contradictions(local_memory_dir(temp))
+            self.assertEqual([h for h in hits if h.kind == "numeric"], [])
+
+    def test_rates_and_adjacent_unrelated_numbers_have_distinct_units(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            initialize_memory_fabric(temp)
+            for key, body in (
+                ("measurements/rate-a", "The held-out refusal rate is 28.8%."),
+                ("measurements/rate-b", "The held-out refusal rate is 27.4%."),
+                ("measurements/sample", "The held-out corpus rate table | ~51.5M | ~28.8M |"),
+            ):
+                write_memory_store(temp, key, body)
+            hits = detect_contradictions(local_memory_dir(temp))
+            numeric = [h for h in hits if h.kind == "numeric"]
+            self.assertEqual(len(numeric), 1, hits)
+            self.assertIn("28.8 %", numeric[0].message)
+            self.assertIn("27.4 %", numeric[0].message)
+
+    def test_same_corpus_labels_can_describe_different_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            initialize_memory_fabric(temp)
+            write_memory_store(
+                temp, "measurements/ocr-loss", "The OCR damage audit found Bible 0% spans lost."
+            )
+            write_memory_store(
+                temp, "measurements/training-mix", "The training mix contains Bible 3.6% of tokens."
+            )
+            hits = detect_contradictions(local_memory_dir(temp))
+            self.assertEqual([h for h in hits if h.kind == "numeric"], [])
+
     def test_unrelated_numbers_in_similar_notes_are_not_numeric_hits(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             initialize_memory_fabric(temp)

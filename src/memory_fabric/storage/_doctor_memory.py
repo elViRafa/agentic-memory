@@ -182,8 +182,8 @@ def _check_adr_in_diary_prefix(memory_dir: Path, warnings: list[str]) -> None:
     if not store_root.is_dir():
         return
     adr_re = re.compile(
-        r"\b(we decided|decision:|must not|do not use|adr\b|we chose)\b",
-        re.IGNORECASE,
+        r"^(?:#{1,6}\s+)?(?:decision|adr)\b|\bwe (?:decided|chose)\b",
+        re.IGNORECASE | re.MULTILINE,
     )
     diary_prefixes = ("pretraining/", "fine-tuning/")
     flagged = 0

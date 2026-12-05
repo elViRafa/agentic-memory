@@ -19,6 +19,7 @@ import struct
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -402,6 +403,13 @@ def load_search_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         return []
 
 
+@lru_cache(maxsize=1024)
+def _decode_embedding(packed: bytes, dimension: int) -> tuple[tuple[float, ...], float] | None:
+    vector = struct.unpack(f"<{dimension}f", packed)
+    norm = math.hypot(*vector)
+    return (vector, norm) if math.isfinite(norm) else None
+
+
 def load_embeddings(
     conn: sqlite3.Connection, model: str, hashes: dict[str, str], dimension: int
 ) -> dict[str, tuple[Sequence[float], float]]:
@@ -414,10 +422,9 @@ def load_embeddings(
         if hashes.get(path) != digest or not isinstance(dim, int) or dim != dimension:
             continue
         if isinstance(packed, bytes) and len(packed) == 4 * dim:
-            vector = struct.unpack(f"<{dim}f", packed)
-            norm = math.hypot(*vector)
-            if math.isfinite(norm):
-                vectors[path] = (vector, norm)
+            decoded = _decode_embedding(packed, dim)
+            if decoded is not None:
+                vectors[path] = decoded
     return vectors
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -26,6 +27,7 @@ from memory_fabric.storage import (
     read_memory_store,
     write_memory_store,
 )
+from memory_fabric.storage._doctor_environment import _check_install_drift
 from memory_fabric.storage.contradictions import Contradiction, detect_contradictions
 from memory_fabric.storage.review import (
     drop_review,
@@ -46,6 +48,60 @@ def project(tmp_path: Path) -> str:
 
 def _metadata(cwd: str, path: str) -> dict:
     return read_memory_store(cwd, path)["metadata"]
+
+
+def test_doctor_distinguishes_copied_launcher_from_install_drift(tmp_path: Path) -> None:
+    launcher = tmp_path / "shims" / "ai-memory.exe"
+    installed = tmp_path / "venv" / "Scripts" / launcher.name
+    launcher.parent.mkdir()
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(b"installed launcher")
+    launcher.write_bytes(installed.read_bytes())
+    with (
+        patch("shutil.which", return_value=str(launcher)),
+        patch("sys.executable", str(installed.with_name("python.exe"))),
+    ):
+        warnings: list[str] = []
+        _check_install_drift(str(tmp_path), warnings)
+        assert warnings == []
+        prior = launcher.stat()
+        launcher.write_bytes(b"different launcher")
+        os.utime(launcher, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+        _check_install_drift(str(tmp_path), warnings)
+        assert any("different installation" in warning for warning in warnings)
+
+
+def test_doctor_distinguishes_decision_from_run_instructions(project: str) -> None:
+    write_memory_store(
+        project,
+        "pretraining/run-receipt",
+        "# Run receipt\n\nDo not use this receipt as the current adapter pointer.",
+    )
+    write_memory_store(
+        project,
+        "fine-tuning/output-policy",
+        "# Decision: preserve raw output\n\nKeep an unmodified copy for replay.",
+    )
+    warnings = doctor(project)["warnings"]
+    placement = [warning for warning in warnings if "ADR under a diary prefix" in warning]
+    assert len(placement) == 1
+    assert "fine-tuning/output-policy.md" in placement[0]
+
+
+def test_metadata_only_append_keeps_stale_review_status(project: str) -> None:
+    path = "fine-tuning/receipt"
+    write_memory_store(project, path, "The prior run used the fallback checkpoint.")
+    stored = memory_store_dir(project) / f"{path}.md"
+    metadata, body = parse_frontmatter(stored.read_text(encoding="utf-8"))
+    metadata["review_status"] = "stale"
+    stored.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
+
+    write_memory_store(project, path, "", priority="low", mode="append")
+
+    updated, persisted_body = parse_frontmatter(stored.read_text(encoding="utf-8"))
+    assert updated["review_status"] == "stale"
+    assert updated["priority"] == "low"
+    assert persisted_body == body
 
 
 def _legacy_review(cwd: str, name: str, *, candidate: str, successor: str) -> Path:

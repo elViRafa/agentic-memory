@@ -91,6 +91,38 @@ def error_text(result: Any) -> str:
 
 
 @unittest.skipUnless(HAS_MCP, "optional mcp dependency not installed")
+class RetrievalFixtureTool(unittest.TestCase):
+    @async_test
+    async def test_validates_and_replaces_default_fixture(self) -> None:
+        from memory_fabric.eval._fixture_reader import _load_retrieval_cases
+        from memory_fabric.storage import initialize_memory_fabric
+
+        with tempfile.TemporaryDirectory() as temp:
+            initialize_memory_fabric(temp)
+            async with mcp_session() as client:
+                content = "- query: stale citation rules\n  expected_store_paths:\n    - decisions/verify\n"
+                args = {"cwd": temp, "content": content}
+                first = structured(await client.call_tool("write_retrieval_fixture_tool", args))
+                path = Path(first["path"])
+                self.assertEqual(first["case_count"], 1)
+                self.assertTrue(first["changed"])
+                self.assertEqual(_load_retrieval_cases(path)[0]["query"], "stale citation rules")
+                again = structured(await client.call_tool("write_retrieval_fixture_tool", args))
+                self.assertFalse(again["changed"])
+                for invalid in (
+                    "- query: bad options\n  expected_store_paths:\n  k: invalid\n",
+                    "- query: invalid path\n  must_include_store_path: ../../elsewhere\n",
+                    content + "  unknown: unsupported\n",
+                    "# api_key=sk-proj-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\n" + content,
+                ):
+                    result = await client.call_tool(
+                        "write_retrieval_fixture_tool", {"cwd": temp, "content": invalid}
+                    )
+                    self.assertTrue(error_text(result))
+                    self.assertEqual(path.read_bytes(), content.encode("utf-8"))
+
+
+@unittest.skipUnless(HAS_MCP, "optional mcp dependency not installed")
 class DreamToolRegressions(unittest.TestCase):
     """P-13 and its previously-unnoticed sibling, exercised through the real server."""
 
