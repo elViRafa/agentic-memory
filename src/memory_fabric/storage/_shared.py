@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
+from memory_fabric.paths import _IGNORED_LOCAL_MEMORY_DIRS as _IGNORED_LOCAL_MEMORY_DIRS
 from memory_fabric.paths import local_memory_dir, memory_store_dir
 
 FRAGMENT_MARKER = re.compile(
@@ -233,9 +234,6 @@ def _iter_markdown_files(root: Path) -> Iterable[Path]:
     if not root.exists():
         return []
     return sorted(path for path in root.rglob("*.md") if path.is_file())
-
-
-_IGNORED_LOCAL_MEMORY_DIRS = frozenset({"private", "snapshots", "evals", "candidates"})
 
 
 def _is_generated_review_map(memory_dir: Path, path: Path) -> bool:

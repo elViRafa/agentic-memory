@@ -11,7 +11,7 @@ from memory_fabric.cli._output import _print_result
 
 def run(args: argparse.Namespace, cwd: str, parser: argparse.ArgumentParser) -> int:
     if args.command == "digest":
-        from memory_fabric.storage.digest import digest_memory, write_view_output
+        from memory_fabric._digest import digest_memory, write_view_output
 
         digest = digest_memory(cwd, args.since)
         if args.out:

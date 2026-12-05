@@ -19,6 +19,8 @@ from memory_fabric.cli import main
 
 assert main(["--cwd", sys.argv[1], "digest", "--since", "2026-11-28"]) == 0
 assert "memory_fabric.eval" not in sys.modules
+assert "memory_fabric.client_hooks" not in sys.modules
+assert "memory_fabric.diary" not in sys.modules
 
 from memory_fabric import evaluate_memory_quality, initialize_memory_fabric
 from memory_fabric.eval import evaluate_memory_quality as direct_eval
@@ -51,10 +53,13 @@ def test_digest_dates_and_deterministic_output(tmp_path: Path, capsys) -> None:
         title="<script>Title</script>",
     )
     _note(tmp_path, "reviews/draft", "Pending review.", last_updated="2026-12-04")
+    _note(tmp_path, "decisions/private/omit", "Private draft.", last_updated="2026-12-04")
+    _note(tmp_path, "decisions/nested/current", "Nested decision.", last_updated="2026-12-03")
     actual = digest_memory(str(tmp_path), today=date(2026, 12, 4))
     assert actual == digest_memory(str(tmp_path), "2026-11-28")
     assert "2026-11-27" not in actual and "Pending review" not in actual
     assert "Recorded on the inclusive boundary" in actual
+    assert "Nested decision" in actual and "Private draft" not in actual
     assert actual.index("decisions/active") < actual.index("failures/repeat")
     assert "2 occurrences" in actual and "<script>" not in actual and "&lt;script&gt;" in actual
     export = tmp_path / "output" / "recent.md"

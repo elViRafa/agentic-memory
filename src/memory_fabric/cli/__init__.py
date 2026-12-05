@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from memory_fabric.cli.parser import build_parser as build_parser
+from memory_fabric.cli.parser import parse_cli_args
 
 
 def _ensure_utf8_output() -> None:
@@ -34,8 +35,7 @@ def _ensure_utf8_output() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _ensure_utf8_output()
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    parser, args = parse_cli_args(sys.argv[1:] if argv is None else argv)
 
     if args.command == "hook-run":
         from memory_fabric.hook_runner import run_cursor_hook

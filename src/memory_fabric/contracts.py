@@ -122,6 +122,12 @@ class EpisodicJournalResult(TypedDict):
     warnings: list[str]
 
 
+class RetrievalFixtureWriteResult(TypedDict):
+    path: str
+    case_count: int
+    changed: bool
+
+
 class StoreWriteResult(TypedDict):
     changed: bool
     path: str

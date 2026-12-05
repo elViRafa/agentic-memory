@@ -9,6 +9,7 @@ from pathlib import Path
 
 APP_DIR_NAME = "memory-fabric"
 LOCAL_MEMORY_DIR = ".ai-memory"
+_IGNORED_LOCAL_MEMORY_DIRS = frozenset({"private", "snapshots", "evals", "candidates"})
 
 # Directories that should never be used as a project root — writing memory
 # files here could corrupt the OS or expose sensitive files.

@@ -39,6 +39,9 @@ if mcp is not None:
     from memory_fabric._mcp_tools import write_failure_memory_tool as write_failure_memory_tool
     from memory_fabric._mcp_tools import write_local_memory_tool as write_local_memory_tool
     from memory_fabric._mcp_tools import write_memory_store_tool as write_memory_store_tool
+    from memory_fabric._mcp_tools import (
+        write_retrieval_fixture_tool as write_retrieval_fixture_tool,
+    )
     from memory_fabric._mcp_tools import write_session_journal_tool as write_session_journal_tool
 
     for _handler in (
@@ -62,6 +65,7 @@ if mcp is not None:
         read_memory_store_tool,
         list_memory_store_tool,
         delete_memory_store_tool,
+        write_retrieval_fixture_tool,
         write_session_journal_tool,
         write_failure_memory_tool,
     ):

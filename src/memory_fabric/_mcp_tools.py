@@ -12,6 +12,7 @@ from memory_fabric.contracts import (
     InitResult,
     MemorySection,
     PatchPreview,
+    RetrievalFixtureWriteResult,
     ReviewActionResult,
     ReviewListResult,
     SearchResult,
@@ -381,6 +382,16 @@ def delete_memory_store_tool(
     """Remove a memory-store file by its semantic path."""
     safe = _safe_cwd(cwd)
     return delete_memory_store(safe, store_path=store_path)
+
+
+@wrap_mcp_tool("write_retrieval_fixture_tool")
+def write_retrieval_fixture_tool(
+    cwd: str, content: str, context: Context | None = None
+) -> RetrievalFixtureWriteResult:
+    """Validate and write the default YAML retrieval cases for the workspace."""
+    from memory_fabric.eval._fixture_writer import write_retrieval_fixture
+
+    return write_retrieval_fixture(_safe_cwd(cwd), content)
 
 
 @wrap_mcp_tool("write_session_journal_tool")
