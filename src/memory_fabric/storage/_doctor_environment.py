@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import os
 import re
 import shlex
@@ -101,12 +102,15 @@ def _check_install_drift(cwd: str, warnings: list[str]) -> None:
     on_path = shutil.which("ai-memory")
     if on_path:
         try:
-            path_dir = Path(on_path).resolve().parent
+            path_binary = Path(on_path).resolve()
             running_dir = Path(sys.executable).resolve().parent
         except OSError:
-            path_dir = None
-            running_dir = None
-        if path_dir is not None and running_dir is not None and path_dir != running_dir:
+            path_binary = None
+        if (
+            path_binary is not None
+            and path_binary.parent != running_dir
+            and not _same_entry_point(path_binary, running_dir)
+        ):
             warnings.append(
                 f"`ai-memory` on PATH resolves to `{on_path}`, a different installation than the one "
                 f"running this command (`{running_dir}`). Bare `ai-memory` invocations (old git hooks, "
@@ -140,6 +144,14 @@ def _check_install_drift(cwd: str, warnings: list[str]) -> None:
         warnings.append(
             f"Fabric CLIs are older than this doctor ({__version__}): " + "; ".join(older) + "."
         )
+
+
+def _same_entry_point(path_binary: Path, running_dir: Path) -> bool:
+    """Package managers can copy the same console launcher onto PATH."""
+    try:
+        return filecmp.cmp(path_binary, running_dir / path_binary.name, shallow=False)
+    except OSError:
+        return False
 
 
 def _check_pypi_drift(warnings: list[str]) -> None:

@@ -26,6 +26,7 @@ from memory_fabric.storage import (
     read_memory_store,
     write_memory_store,
 )
+from memory_fabric.storage._doctor_environment import _check_install_drift
 from memory_fabric.storage.contradictions import Contradiction, detect_contradictions
 from memory_fabric.storage.review import (
     drop_review,
@@ -46,6 +47,25 @@ def project(tmp_path: Path) -> str:
 
 def _metadata(cwd: str, path: str) -> dict:
     return read_memory_store(cwd, path)["metadata"]
+
+
+def test_doctor_distinguishes_copied_launcher_from_install_drift(tmp_path: Path) -> None:
+    launcher = tmp_path / "shims" / "ai-memory.exe"
+    installed = tmp_path / "venv" / "Scripts" / launcher.name
+    launcher.parent.mkdir()
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(b"installed launcher")
+    launcher.write_bytes(installed.read_bytes())
+    with (
+        patch("shutil.which", return_value=str(launcher)),
+        patch("sys.executable", str(installed.with_name("python.exe"))),
+    ):
+        warnings: list[str] = []
+        _check_install_drift(str(tmp_path), warnings)
+        assert warnings == []
+        launcher.write_bytes(b"different launcher")
+        _check_install_drift(str(tmp_path), warnings)
+        assert any("different installation" in warning for warning in warnings)
 
 
 def _legacy_review(cwd: str, name: str, *, candidate: str, successor: str) -> Path:

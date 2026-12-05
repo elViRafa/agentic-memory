@@ -48,6 +48,8 @@ from memory_fabric.storage._shared import (
     _jaccard_similar,
 )
 
+_NUMERIC_CONTEXT_OVERLAP = 0.5
+
 
 def detect_contradictions(memory_root: Path) -> list[Contradiction]:
     """Scan ``memory_root`` and return advisory contradiction records.
@@ -231,21 +233,15 @@ def _detect_numeric(entries: list[_Entry], generic: frozenset[str]) -> list[Cont
                         continue
                     if _successive_version_pair(claim_a.store_path, claim_b.store_path):
                         continue
-                    same_folder = _top_level_prefix(claim_a.store_path) == _top_level_prefix(
-                        claim_b.store_path
-                    )
-                    # Shared rare head is itself a topic signal. Generic heads
-                    # without a unit are index/noise ("note 3"); with a unit they
-                    # still need claim Jaccard. Cross-folder rare heads need topic.
-                    if head_is_generic:
-                        if not unit:
-                            continue
-                        if not _jaccard_similar(
-                            claim_a.text, claim_b.text, threshold=_SAME_TOPIC_JACCARD
-                        ):
-                            continue
-                    elif not same_folder and not _same_topic_claims(
-                        claim_a, claim_b, generic, same_folder=False
+                    if head_is_generic and not unit:
+                        continue
+                    # The same label and unit can describe different measurements,
+                    # such as OCR loss and training mix share for the same corpus.
+                    context_a = claim_a.content_words - {head}
+                    context_b = claim_b.content_words - {head}
+                    common = context_a & context_b
+                    if not common or len(common) < _NUMERIC_CONTEXT_OVERLAP * len(
+                        context_a | context_b
                     ):
                         continue
                     cat = _top_level_prefix(claim_a.store_path) or _top_level_prefix(
