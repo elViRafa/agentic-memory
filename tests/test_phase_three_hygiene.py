@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -63,7 +64,9 @@ def test_doctor_distinguishes_copied_launcher_from_install_drift(tmp_path: Path)
         warnings: list[str] = []
         _check_install_drift(str(tmp_path), warnings)
         assert warnings == []
+        prior = launcher.stat()
         launcher.write_bytes(b"different launcher")
+        os.utime(launcher, ns=(prior.st_atime_ns, prior.st_mtime_ns))
         _check_install_drift(str(tmp_path), warnings)
         assert any("different installation" in warning for warning in warnings)
 

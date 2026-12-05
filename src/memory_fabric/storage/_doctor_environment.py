@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import filecmp
 import os
 import re
 import shlex
@@ -149,7 +148,9 @@ def _check_install_drift(cwd: str, warnings: list[str]) -> None:
 def _same_entry_point(path_binary: Path, running_dir: Path) -> bool:
     """Package managers can copy the same console launcher onto PATH."""
     try:
-        return filecmp.cmp(path_binary, running_dir / path_binary.name, shallow=False)
+        launcher = (running_dir / path_binary.name).read_bytes()
+        with path_binary.open("rb") as candidate:
+            return candidate.read(len(launcher) + 1) == launcher
     except OSError:
         return False
 
