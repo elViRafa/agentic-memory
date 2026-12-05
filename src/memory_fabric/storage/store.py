@@ -240,8 +240,10 @@ def write_memory_store(
                 f"{store_path} reads as resolved/historical; stored as priority=low "
                 "instead of high."
             )
-        # Body rewrite clears sticky stale — standing roles are not age-restamped.
-        if str(metadata.get("review_status") or "").strip().lower() == "stale":
+        # Metadata-only appends leave the existing body and review state intact.
+        if (mode == "replace" or redacted.strip()) and (
+            str(metadata.get("review_status") or "").strip().lower() == "stale"
+        ):
             metadata.pop("review_status", None)
         if evidence is not None:
             metadata["evidence"] = evidence
