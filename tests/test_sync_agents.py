@@ -158,9 +158,10 @@ class GracefulDegradationClauseTests(IsolatedProjectTestCase):
         self.assertIn("skip this memory protocol entirely", GRACEFUL_DEGRADATION_RULE)
         self.assertIn("do NOT substitute another memory system", GRACEFUL_DEGRADATION_RULE)
         self.assertIn("never excuse ignoring project rules", GRACEFUL_DEGRADATION_RULE)
-        # The startup rule's "No exceptions" is what the agent fixated on; it
-        # has to name rule 0 rather than leave the two rules to be adjudicated.
-        self.assertIn("No exceptions — other than rule 0 above", MEMORY_INSTRUCTIONS)
+        # Startup names the fallback while directing available clients to task recall.
+        self.assertIn("When Memory Fabric MCP is available (see rule 0)", MEMORY_INSTRUCTIONS)
+        self.assertIn("pass its summary as `query`", MEMORY_INSTRUCTIONS)
+        self.assertIn("comma-separated `files_open`", MEMORY_INSTRUCTIONS)
 
     def test_sentence_query_stays_on_keyword_search(self) -> None:
         for text in (MEMORY_INSTRUCTIONS, THIN_CURSOR_RULE, build_agent_router_skill()):
@@ -218,6 +219,8 @@ class BlockOrderTests(IsolatedProjectTestCase):
     def test_existing_block_order_is_never_rearranged(self) -> None:
         """Files already carrying both blocks keep the layout their user has."""
         agents_md = Path(self.temp) / "AGENTS.md"
+        _disable_builtin_sync(self.temp)
+        sync_agent_rules(self.temp)
         instructions_first = agents_md.read_text(encoding="utf-8").rstrip("\n")
         agents_md.write_text(
             instructions_first
@@ -241,6 +244,8 @@ class BlockOrderTests(IsolatedProjectTestCase):
         exactly — the blank-line separator is added and removed on the same side."""
         for relative in self.SHARED_FILES:
             path = Path(self.temp) / relative
+            _disable_builtin_sync(self.temp)
+            sync_agent_rules(self.temp)
             path.parent.mkdir(parents=True, exist_ok=True)
             user_top = f"# {relative}\n\nHand-written intro.\n\n"
             baseline = user_top + path.read_text(encoding="utf-8") if path.exists() else user_top
@@ -287,24 +292,53 @@ class MarkerBlockTests(IsolatedProjectTestCase):
         self.assertNotIn("First version.", text)
         self.assertEqual(text.count(DIRECTIVES_BLOCK_START), 1)
 
-    def test_claude_md_legacy_heading_upgraded_to_markers_once(self) -> None:
-        claude_md = Path(self.temp) / "CLAUDE.md"
-        user_top = "# Team conventions\n\nUse ruff.\n\n"
-        legacy = "## Memory Fabric — Semantic Store Agent Instructions\n\nstale old protocol\n"
-        claude_md.write_text(user_top + legacy, encoding="utf-8")
-        _disable_builtin_sync(self.temp)
-
-        sync_agent_rules(self.temp)
-        text = claude_md.read_text(encoding="utf-8")
-        self.assertTrue(text.startswith(user_top))
+    def test_custom_claude_rules_under_a_legacy_heading_are_preserved(self) -> None:
+        path = Path(self.temp) / "CLAUDE.md"
+        custom = "# Team conventions\n\n## Memory Fabric — Semantic Store Agent Instructions\n\nKeep local notes.\n"
+        path.write_text(custom, encoding="utf-8")
+        sync_agent_rules(self.temp, clean_legacy=True)
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(custom))
         self.assertIn(INSTRUCTIONS_BLOCK_START, text)
-        self.assertNotIn("stale old protocol", text)
 
-        # Doctor no longer flags the upgraded file.
-        report = doctor(self.temp)
-        self.assertFalse(
-            [w for w in report["warnings"] if "CLAUDE.md" in w and "managed markers" in w]
+    def test_init_syncs_existing_agents_and_preserves_crlf(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "AGENTS.md"
+            original = b"# Project\r\n\r\nUse a custom test runner.\r\n"
+            path.write_bytes(original)
+            initialize_memory_fabric(temp)
+            synced = path.read_bytes()
+            self.assertTrue(synced.startswith(original + b"\r\n---\r\n"))
+            self.assertIn(INSTRUCTIONS_BLOCK_START.encode(), synced)
+            self.assertIn(DIRECTIVES_BLOCK_START.encode(), synced)
+            self.assertTrue(sync_agent_rules(temp, check=True)["success"])
+            self.assertEqual(initialize_memory_fabric(temp)["files_created"], [])
+            self.assertEqual(path.read_bytes(), synced)
+
+    def test_clean_legacy_upgrades_only_exact_protocol_text(self) -> None:
+        from memory_fabric.templates import build_agents_md_instructions
+
+        path = Path(self.temp) / "AGENTS.md"
+        path.write_text(
+            "# Project\n\n" + build_agents_md_instructions() + "\n## Project notes\n\nKeep.\n",
+            encoding="utf-8",
         )
+        sync_agent_rules(self.temp, clean_legacy=True)
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# Project\n\n"))
+        self.assertTrue(text.endswith("## Project notes\n\nKeep.\n"))
+        self.assertEqual(text.count("## Memory Fabric — Semantic Store Agent Instructions"), 1)
+        self.assertTrue(sync_agent_rules(self.temp, check=True, clean_legacy=True)["success"])
+
+    def test_invalid_markers_are_reported_and_preserved(self) -> None:
+        path = Path(self.temp) / "AGENTS.md"
+        original = INSTRUCTIONS_BLOCK_START + "\nUnclosed project content.\n"
+        path.write_text(original, encoding="utf-8")
+        for check in (True, False):
+            result = sync_agent_rules(self.temp, check=check)
+            self.assertFalse(result["success"])
+            self.assertTrue(result["warnings"])
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
 
 
 class TeardownTests(IsolatedProjectTestCase):

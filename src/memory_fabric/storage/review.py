@@ -1,22 +1,26 @@
-"""Drain ``review_status: pending`` / ``needs-review`` captures into real memories.
-
-Contradiction hits are also queued here as advisory close proposals. Promote
-is what writes ``superseded_by``; the detector never closes on its own.
-"""
+"""Pending reviews, including legacy store-backed review IDs."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
-from typing import Any
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, TypedDict
 
 from memory_fabric.contracts import ReviewActionResult, ReviewEntry, ReviewListResult
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
+from memory_fabric.locking import locked_file
 from memory_fabric.paths import local_memory_dir, memory_store_dir
+from memory_fabric.security import redact_secrets
 from memory_fabric.storage._shared import (
     _is_ignored_local_memory_path,
     _iter_markdown_files,
     _path_to_store_path,
+    _resolve_store_file,
     _validate_store_path,
 )
 from memory_fabric.storage.close import (
@@ -29,129 +33,299 @@ from memory_fabric.templates import now_iso
 
 _PENDING_STATUSES = frozenset({"pending", "needs-review"})
 _PENDING_TAGS = frozenset({"needs-review", "passive-capture", "contradiction-review"})
-_CONTRADICTION_KIND_TO_CLOSE = {
-    "replacement": "update",
-    "reversal": "revision",
-    "numeric": "revision",
-    "polarity": "revision",
-    "llm": "revision",
-}
+_SETTLED_STATUSES = frozenset({"promoted", "dropped", "discarded", "consolidated"})
+_REVISION_KINDS = frozenset({"reversal", "numeric", "polarity", "llm"})
+
+
+class _Review(TypedDict):
+    metadata: dict[str, Any]
+    body: str
 
 
 def _is_pending(metadata: dict[str, Any]) -> bool:
     status = str(metadata.get("review_status") or "").strip().lower()
-    if status in _PENDING_STATUSES:
-        return True
     tags = metadata.get("tags")
-    if isinstance(tags, list) and _PENDING_TAGS.intersection(str(t).lower() for t in tags):
-        return status not in {"promoted", "dropped", "discarded", "consolidated"}
+    return status in _PENDING_STATUSES or (
+        status not in _SETTLED_STATUSES
+        and isinstance(tags, list)
+        and bool(_PENDING_TAGS.intersection(str(tag).lower() for tag in tags))
+    )
+
+
+def _queue_path(cwd: str) -> Path:
+    return local_memory_dir(cwd) / "evals" / "reviews.json"
+
+
+def _load_queue(path: Path) -> dict[str, _Review]:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(document, dict) or document.get("version") != 1:
+        raise ValueError(f"Unsupported review queue format: {path}")
+    records = document.get("records")
+    if not isinstance(records, dict) or any(
+        not isinstance(record, dict)
+        or not isinstance(record.get("metadata"), dict)
+        or not isinstance(record.get("body"), str)
+        for record in records.values()
+    ):
+        raise ValueError(f"Invalid review records: {path}")
+    return records
+
+
+def _save_queue(path: Path, records: dict[str, _Review]) -> None:
+    # Flush a sibling first. A crash or failed replace leaves the previous
+    # queue and every legacy source available for retry.
+    temporary = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump({"version": 1, "records": records}, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _normalize_source(value: Any) -> str:
+    text = str(value or "").strip().casefold().replace("\\", "/")
+    return text.removeprefix("store:").lstrip("/").removeprefix("memory-store/").removesuffix(".md")
+
+
+def _review_key(review_id: str, metadata: dict[str, Any]) -> tuple[str, str, str]:
+    kind = str(metadata.get("contradiction_kind") or "").strip().lower()
+    candidate = _normalize_source(metadata.get("close_candidate"))
+    successor = _normalize_source(metadata.get("close_successor"))
+    if not kind or not candidate:
+        return ("id", review_id, "")
+    a, b = sorted((candidate, successor))
+    return kind, a, b
+
+
+def _legacy_records(cwd: str, warnings: list[str]) -> Iterator[tuple[str, Path, _Review]]:
+    root = memory_store_dir(cwd)
+    for path in _iter_markdown_files(root / "reviews"):
+        if path.name == "index.md" or path.is_symlink():
+            continue
+        try:
+            metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            warnings.append(f"{path}: {exc}")
+            continue
+        if not (
+            _is_pending(metadata)
+            or metadata.get("contradiction_kind")
+            or path.stem.startswith(("contradiction-", "prose-superseded-"))
+        ):
+            continue
+        yield _path_to_store_path(root, path), path, {"metadata": metadata, "body": body}
+
+
+def _retire_review_map(cwd: str) -> bool:
+    path = local_memory_dir(cwd) / "reviews.md"
+    try:
+        metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, FrontmatterError):
+        return False
+    digest = hashlib.md5(body.strip().encode("utf-8")).hexdigest()
+    if metadata.get("generated") and metadata.get("body_hash") == digest:
+        path.unlink()
+        return True
     return False
 
 
-def list_pending_reviews(cwd: str, max_results: int = 100) -> ReviewListResult:
-    """List store entries waiting to be promoted or dropped."""
-    store_root = memory_store_dir(cwd)
-    memory_dir = local_memory_dir(cwd)
-    entries: list[ReviewEntry] = []
+def migrate_legacy_reviews(cwd: str) -> tuple[list[str], list[str]]:
+    path = _queue_path(cwd)
     warnings: list[str] = []
-    if not store_root.exists():
-        return {"entries": [], "total": 0, "warnings": ["Memory store not found."]}
+    removed: list[str] = []
+    with locked_file(path):
+        records = _load_queue(path)
+        legacy = list(_legacy_records(cwd, warnings))
+        new = {key: item for key, _, item in legacy if key not in records}
+        if new:
+            records.update(new)
+            _save_queue(path, records)
+        for key, source, item in legacy:
+            stored = records[key]
+            # The queue may already have settled this ID. Preserve a differently
+            # edited legacy record for manual review rather than overwriting it.
+            if stored["body"] != item["body"]:
+                warnings.append(
+                    f"{source}: review ID has different queued content; kept legacy copy."
+                )
+                continue
+            source.unlink(missing_ok=True)
+            removed.append(source.relative_to(local_memory_dir(cwd)).as_posix())
+        if _retire_review_map(cwd):
+            removed.append("reviews.md")
+    return removed, warnings
 
-    for path in _iter_markdown_files(store_root):
-        if _is_ignored_local_memory_path(memory_dir, path) or path.name == "index.md":
+
+def _record_groups(records: dict[str, _Review]) -> dict[tuple[str, str, str], list[str]]:
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    for review_id, record in sorted(records.items()):
+        groups.setdefault(_review_key(review_id, record["metadata"]), []).append(review_id)
+    return groups
+
+
+def _entry(review_id: str, path: Path, record: _Review) -> ReviewEntry:
+    metadata = record["metadata"]
+    return {
+        "store_path": review_id,
+        "path": str(path),
+        "title": str(metadata.get("title") or review_id.rsplit("/", 1)[-1]),
+        "summary": str(metadata.get("summary") or ""),
+        "review_status": str(metadata.get("review_status") or "pending"),
+        "preview": record["body"].strip()[:400],
+    }
+
+
+def _pending_proposals(cwd: str, warnings: list[str]) -> list[ReviewEntry]:
+    queue_path = _queue_path(cwd)
+    try:
+        records = _load_queue(queue_path)
+    except (OSError, ValueError) as exc:
+        warnings.append(str(exc))
+        records = {}
+    paths = dict.fromkeys(records, queue_path)
+    for key, legacy_path, record in _legacy_records(cwd, warnings):
+        if key not in records:
+            records[key] = record
+            paths[key] = legacy_path
+    return [
+        _entry(keys[0], paths[keys[0]], records[keys[0]])
+        for keys in _record_groups(records).values()
+        if all(_is_pending(records[key]["metadata"]) for key in keys)
+    ]
+
+
+def count_pending_proposals(cwd: str) -> int:
+    return len(_pending_proposals(cwd, []))
+
+
+def list_pending_reviews(cwd: str, max_results: int = 100) -> ReviewListResult:
+    """List unique pending review proposals and existing passive captures."""
+    store = memory_store_dir(cwd)
+    memory = local_memory_dir(cwd)
+    warnings: list[str] = []
+    entries = _pending_proposals(cwd, warnings)
+    for path in _iter_markdown_files(store):
+        if path.name == "index.md" or _is_ignored_local_memory_path(memory, path):
             continue
         try:
             metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, FrontmatterError) as exc:
             warnings.append(f"{path}: {exc}")
             continue
-        if not _is_pending(metadata):
-            continue
-        store_path = _path_to_store_path(store_root, path)
-        entries.append(
-            {
-                "store_path": store_path,
-                "path": str(path),
-                "title": str(metadata.get("title") or path.stem),
-                "summary": str(metadata.get("summary") or ""),
-                "review_status": str(metadata.get("review_status") or "pending"),
-                "preview": body.strip()[:400],
-            }
-        )
-        if len(entries) >= max_results:
-            break
+        if _is_pending(metadata):
+            entries.append(
+                _entry(
+                    _path_to_store_path(store, path),
+                    path,
+                    {
+                        "metadata": metadata,
+                        "body": body,
+                    },
+                )
+            )
+    if not store.is_dir() and not _queue_path(cwd).is_file():
+        warnings.append("Memory store not found.")
+    entries.sort(key=lambda entry: entry["store_path"])
+    return {"entries": entries[: max(0, max_results)], "total": len(entries), "warnings": warnings}
 
-    return {"entries": entries, "total": len(entries), "warnings": warnings}
+
+def _queue_records(cwd: str, proposals: Iterable[tuple[str, _Review]], max_new: int) -> list[str]:
+    path = _queue_path(cwd)
+    with locked_file(path):
+        records = _load_queue(path)
+        existing = set(_record_groups(records))
+        for review_id, _, record in _legacy_records(cwd, []):
+            existing.add(_review_key(review_id, record["metadata"]))
+        added: list[str] = []
+        for review_id, record in proposals:
+            if len(added) >= max_new:
+                break
+            key = _review_key(review_id, record["metadata"])
+            if key in existing or review_id in records:
+                continue
+            records[review_id] = record
+            existing.add(key)
+            added.append(review_id)
+        if added:
+            _save_queue(path, records)
+        return added
+
+
+def _proposal(kind: str, candidate: str, successor: str, body: str) -> tuple[str, _Review]:
+    prose = kind == "prose-superseded"
+    prefix = kind if prose else "contradiction"
+    digest = hashlib.md5(
+        f"{'prose' if prose else kind}:{candidate}:{successor}".encode()
+    ).hexdigest()[:10]
+    slug = re.sub(r"[^a-z0-9]+", "-", candidate).strip("-")[:40]
+    review_id = f"reviews/{prefix}-{slug}-{digest}"
+    title = f"{'Prose superseded' if prose else 'Contradiction'} review: {candidate}"
+    return review_id, {
+        "metadata": {
+            "store_path": review_id,
+            "title": title,
+            "summary": title,
+            "priority": "low",
+            "tags": ["contradiction-review", "needs-review"],
+            "review_status": "pending",
+            "close_candidate": candidate,
+            "close_successor": successor,
+            "suggested_close_kind": "revision" if kind in _REVISION_KINDS else "update",
+            "contradiction_kind": kind,
+            "last_queued": now_iso(),
+        },
+        "body": redact_secrets(body)[0],
+    }
+
+
+def _eligible_source(path: str) -> bool:
+    if not path or path.startswith("reviews/"):
+        return False
+    try:
+        _validate_store_path(path)
+    except ValueError:
+        return False
+    return True
+
+
+def _contradiction_proposals(hits: list[Any]) -> Iterator[tuple[str, _Review]]:
+    for hit in hits:
+        kind = str(getattr(hit, "kind", "") or "llm")
+        a = _normalize_source(getattr(hit, "store_path_a", ""))
+        b = _normalize_source(getattr(hit, "store_path_b", ""))
+        evidence = str(getattr(hit, "evidence", "") or "")
+        successor = _normalize_source(evidence) if kind == "replacement" and "/" in evidence else b
+        candidate = a if successor != a else b
+        if candidate == successor or not (
+            _eligible_source(candidate) and _eligible_source(successor)
+        ):
+            continue
+        description = str(getattr(hit, "message", "") or "")
+        body = f"Proposed close: {candidate} → {successor} ({kind}).\n\n{description}\n"
+        if evidence and evidence != successor:
+            body += f"\nEvidence: {evidence}\n"
+        yield _proposal(kind, candidate, successor, body)
 
 
 def queue_contradiction_reviews(cwd: str, hits: list[Any], *, max_new: int = 20) -> list[str]:
-    """Write pending review stubs for contradiction hits. Does not close anything.
-
-    Returns the store paths that were created or refreshed.
-    """
-    store_root = memory_store_dir(cwd)
-    created: list[str] = []
-    for hit in hits[:max_new]:
-        kind = str(getattr(hit, "kind", "") or "llm")
-        path_a = str(getattr(hit, "store_path_a", "") or "")
-        path_b = str(getattr(hit, "store_path_b", "") or "")
-        message = str(getattr(hit, "message", "") or "")
-        evidence = str(getattr(hit, "evidence", "") or "")
-        if not path_a:
-            continue
-        # Replacement hits name the successor in evidence; otherwise B is the peer.
-        successor = evidence if kind == "replacement" and "/" in evidence else path_b
-        closed_candidate = path_a if successor != path_a else path_b
-        if not successor or not closed_candidate:
-            continue
-        slug_src = f"{kind}:{closed_candidate}:{successor}"
-        digest = hashlib.md5(slug_src.encode("utf-8")).hexdigest()[:10]
-        safe_a = re.sub(r"[^a-z0-9]+", "-", closed_candidate.casefold()).strip("-")[:40]
-        store_path = f"reviews/contradiction-{safe_a}-{digest}"
-        close_kind = _CONTRADICTION_KIND_TO_CLOSE.get(kind, "revision")
-        body = (
-            f"Proposed close: `{closed_candidate}` → `{successor}` "
-            f"(close_kind={close_kind}, detector={kind}).\n\n"
-            f"{message}\n"
-        )
-        if evidence and evidence != successor:
-            body += f"\nEvidence: {evidence}\n"
-        result = write_memory_store(
-            cwd,
-            store_path=store_path,
-            content=body,
-            title=f"Contradiction review: {closed_candidate}",
-            tags=["contradiction-review", "needs-review"],
-            priority="low",
-            mode="replace",
-        )
-        # Stamp structured fields for promote_review.
-        dest = store_root / "reviews" / f"contradiction-{safe_a}-{digest}.md"
-        if dest.exists():
-            meta, existing = parse_frontmatter(dest.read_text(encoding="utf-8"))
-            meta["review_status"] = "pending"
-            meta["close_candidate"] = closed_candidate
-            meta["close_successor"] = successor
-            meta["suggested_close_kind"] = close_kind
-            meta["contradiction_kind"] = kind
-            meta["last_queued"] = now_iso()
-            dest.write_text(dump_frontmatter(meta, existing), encoding="utf-8")
-        if result.get("changed"):
-            created.append(store_path)
-    return created
+    return _queue_records(cwd, _contradiction_proposals(hits), max_new) if hits else []
 
 
-def queue_prose_superseded_reviews(cwd: str, *, max_new: int = 20) -> list[str]:
-    """Queue review stubs for files that claim supersession in prose only."""
-    store_root = memory_store_dir(cwd)
-    memory_dir = local_memory_dir(cwd)
-    created: list[str] = []
-    if not store_root.is_dir():
-        return created
-    for path in _iter_markdown_files(store_root):
-        if len(created) >= max_new:
-            break
-        if _is_ignored_local_memory_path(memory_dir, path) or path.name == "index.md":
+def _prose_proposals(cwd: str) -> Iterator[tuple[str, _Review]]:
+    root = memory_store_dir(cwd)
+    for path in _iter_markdown_files(root):
+        if path.name == "index.md" or _is_ignored_local_memory_path(root.parent, path):
             continue
         try:
             metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
@@ -159,156 +333,172 @@ def queue_prose_superseded_reviews(cwd: str, *, max_new: int = 20) -> list[str]:
             continue
         if not body_claims_superseded_without_field(metadata, body):
             continue
-        store_path = _path_to_store_path(store_root, path)
-        if store_path.startswith("reviews/"):
-            continue
-        named = extract_named_store_paths(body[:1200])
-        successor = next((p for p in named if p != store_path), "")
-        digest = hashlib.md5(f"prose:{store_path}:{successor}".encode()).hexdigest()[:10]
-        safe = re.sub(r"[^a-z0-9]+", "-", store_path.casefold()).strip("-")[:40]
-        review_path = f"reviews/prose-superseded-{safe}-{digest}"
-        body_out = (
-            f"Prose claims supersession without a `supersedes:` field.\n\n"
-            f"Candidate to close: `{store_path}`\n"
-            f"Suggested successor: `{successor or '(none named)'}`\n\n"
-            f"Promote to write superseded_by, or drop if the prose is wrong.\n"
+        candidate = _path_to_store_path(root, path)
+        successor = next(
+            (
+                item
+                for raw in extract_named_store_paths(body[:1200])
+                if (item := _normalize_source(raw)) != candidate and _eligible_source(item)
+            ),
+            "",
         )
-        result = write_memory_store(
-            cwd,
-            store_path=review_path,
-            content=body_out,
-            title=f"Prose superseded review: {store_path}",
-            tags=["contradiction-review", "needs-review", "prose-superseded"],
-            priority="low",
-            mode="replace",
+        preview = (
+            "Prose claims supersession without a structured close.\n\n"
+            f"Candidate to close: {candidate}\n"
+            f"Suggested successor: {successor or '(none named)'}\n"
         )
-        dest = store_root / "reviews" / f"prose-superseded-{safe}-{digest}.md"
-        if dest.exists():
-            meta, existing = parse_frontmatter(dest.read_text(encoding="utf-8"))
-            meta["review_status"] = "pending"
-            meta["close_candidate"] = store_path
-            if successor:
-                meta["close_successor"] = successor
-            meta["suggested_close_kind"] = "update"
-            meta["contradiction_kind"] = "prose-superseded"
-            meta["last_queued"] = now_iso()
-            dest.write_text(dump_frontmatter(meta, existing), encoding="utf-8")
-        if result.get("changed"):
-            created.append(review_path)
-    return created
+        yield _proposal("prose-superseded", candidate, successor, preview)
 
 
-def promote_review(cwd: str, store_path: str, target_store_path: str) -> ReviewActionResult:
-    """Promote a pending capture, or apply a queued contradiction close.
+def queue_prose_superseded_reviews(cwd: str, *, max_new: int = 20) -> list[str]:
+    return _queue_records(cwd, _prose_proposals(cwd), max_new)
 
-    For contradiction reviews (``reviews/contradiction-*``), *target_store_path*
-    may be empty: the stub's ``close_candidate`` / ``close_successor`` are used
-    and ``superseded_by`` is written on the candidate.
-    """
-    _validate_store_path(store_path)
-    source = memory_store_dir(cwd) / f"{store_path}.md"
-    if not source.exists():
-        # Nested path under reviews/
-        parts = store_path.replace("\\", "/").strip("/").split("/")
-        source = memory_store_dir(cwd).joinpath(*parts[:-1], f"{parts[-1]}.md")
-    if not source.exists():
-        raise FileNotFoundError(f"Review source not found: {store_path}")
-    metadata, body = parse_frontmatter(source.read_text(encoding="utf-8"))
+
+def _promote(
+    cwd: str, store_path: str, target_store_path: str, source: Path, record: _Review
+) -> ReviewActionResult:
+    metadata = record["metadata"]
+    candidate = str(metadata.get("close_candidate") or "").strip()
+    successor = str(metadata.get("close_successor") or "").strip()
+    # A prose proposal with no named successor uses the promoter's target.
+    if candidate and not successor and target_store_path:
+        successor = target_store_path
     warnings: list[str] = []
-
-    # Contradiction close: promote writes superseded_by, keeps both texts.
-    close_candidate = str(metadata.get("close_candidate") or "").strip()
-    close_successor = str(metadata.get("close_successor") or "").strip()
-    if close_candidate and close_successor:
-        kind = str(metadata.get("suggested_close_kind") or "update")
+    action = "promote"
+    result_path = str(source)
+    if candidate and successor:
+        if candidate == successor or not (
+            _eligible_source(candidate) and _eligible_source(successor)
+        ):
+            raise ValueError("A close needs two distinct memory store paths.")
         closed = close_store_file(
             memory_store_dir(cwd),
-            close_candidate,
-            successor=close_successor,
-            close_kind=kind,
+            candidate,
+            successor=successor,
+            close_kind=str(metadata.get("suggested_close_kind") or "update"),
         )
-        metadata["review_status"] = "promoted"
-        metadata["promoted_to"] = close_successor
-        source.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
-        if closed:
-            warnings.append(f"Closed `{close_candidate}` with superseded_by: {close_successor}.")
-        else:
-            warnings.append(
-                f"Promote recorded but `{close_candidate}` was missing or already closed."
+        warnings.append(
+            f"Closed {candidate} with superseded_by: {successor}."
+            if closed
+            else f"Promote recorded but {candidate} was missing or already closed."
+        )
+        action = "promote-close"
+        target_store_path = successor
+    else:
+        if not target_store_path or not _eligible_source(target_store_path):
+            raise ValueError(
+                "A target memory store path is required for non-contradiction reviews."
             )
-        return {
-            "changed": True,
-            "action": "promote-close",
-            "store_path": store_path,
-            "target_store_path": close_successor,
-            "path": str(source),
-            "warnings": warnings,
-        }
-
-    if not target_store_path:
-        raise ValueError("target_store_path is required for non-contradiction reviews")
-    _validate_store_path(target_store_path)
-    provenance = (
-        f"_Promoted from `{store_path}` (review queue). "
-        f"Original status: {metadata.get('review_status') or 'pending'}_\n\n"
-    )
-    write_result = write_memory_store(
-        cwd,
-        store_path=target_store_path,
-        content=provenance + body,
-        title=str(metadata.get("title") or target_store_path.split("/")[-1]),
-        tags=[
-            t
-            for t in list(metadata.get("tags") or [])
-            if str(t).lower() not in {"needs-review", "passive-capture", "contradiction-review"}
-        ]
-        + ["promoted"],
-        priority=str(metadata.get("priority") or "medium"),
-        mode="replace",
-    )
-    # Stamp provenance on the destination and drain the source.
-    dest = memory_store_dir(cwd) / f"{target_store_path}.md"
-    if dest.exists():
-        dest_meta, dest_body = parse_frontmatter(dest.read_text(encoding="utf-8"))
-        dest_meta["promoted_from"] = store_path
-        dest_meta["review_status"] = "current"
-        dest.write_text(dump_frontmatter(dest_meta, dest_body), encoding="utf-8")
-
-    metadata["review_status"] = "promoted"
-    metadata["promoted_to"] = target_store_path
-    source.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
-
+        tags = metadata.get("tags")
+        safe_tags = (
+            [str(tag) for tag in tags if str(tag).lower() not in _PENDING_TAGS]
+            if isinstance(tags, list)
+            else []
+        )
+        provenance = (
+            f"_Promoted from {store_path} (review queue). "
+            f"Original status: {metadata.get('review_status') or 'pending'}_\n\n"
+        )
+        write_result = write_memory_store(
+            cwd,
+            store_path=target_store_path,
+            content=provenance + record["body"],
+            title=str(metadata.get("title") or target_store_path.rsplit("/", 1)[-1]),
+            tags=[*safe_tags, "promoted"],
+            priority=str(metadata.get("priority") or "medium"),
+        )
+        destination = _resolve_store_file(cwd, target_store_path)
+        with locked_file(destination):
+            dest_meta, dest_body = parse_frontmatter(destination.read_text(encoding="utf-8"))
+            dest_meta.update(promoted_from=store_path, review_status="current")
+            destination.write_text(dump_frontmatter(dest_meta, dest_body), encoding="utf-8")
+        result_path = write_result["path"]
+        warnings.extend(write_result["warnings"])
+    metadata.update(review_status="promoted", promoted_to=target_store_path)
     return {
         "changed": True,
-        "action": "promote",
+        "action": action,
         "store_path": store_path,
         "target_store_path": target_store_path,
-        "path": write_result["path"],
-        "warnings": write_result.get("warnings") or [],
+        "path": result_path,
+        "warnings": warnings,
     }
 
 
-def drop_review(cwd: str, store_path: str) -> ReviewActionResult:
-    """Mark a pending capture as dropped so it leaves the review queue."""
-    _validate_store_path(store_path)
-    source = memory_store_dir(cwd) / f"{store_path}.md"
-    if not source.exists():
-        raise FileNotFoundError(f"Review source not found: {store_path}")
-    metadata, body = parse_frontmatter(source.read_text(encoding="utf-8"))
-    metadata["review_status"] = "dropped"
-    raw_tags = metadata.get("tags")
-    tag_list = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
-    metadata["tags"] = [t for t in tag_list if t.lower() != "needs-review"] + ["dropped"]
-    source.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
+def _drop(store_path: str, path: Path, record: _Review) -> ReviewActionResult:
+    metadata = record["metadata"]
+    tags = metadata.get("tags")
+    tag_list = [str(tag) for tag in tags] if isinstance(tags, list) else []
+    metadata.update(
+        review_status="dropped",
+        tags=[tag for tag in tag_list if tag.lower() not in {"needs-review", "dropped"}]
+        + ["dropped"],
+    )
     return {
         "changed": True,
         "action": "drop",
         "store_path": store_path,
         "target_store_path": "",
-        "path": str(source),
+        "path": str(path),
         "warnings": [],
     }
 
 
+def _review_action(cwd: str, store_path: str, target: str | None) -> ReviewActionResult:
+    review_id = "/".join(_validate_store_path(store_path))
+    if review_id.startswith("reviews/"):
+        path = _queue_path(cwd)
+        with locked_file(path):
+            records = _load_queue(path)
+            for key, _, legacy in _legacy_records(cwd, []):
+                records.setdefault(key, legacy)
+            if review_id not in records:
+                raise FileNotFoundError(f"Review source not found: {store_path}")
+            record = records[review_id]
+            aliases = _record_groups(records)[_review_key(review_id, record["metadata"])]
+            active = all(_is_pending(records[key]["metadata"]) for key in aliases)
+            if not active:
+                return {
+                    "changed": False,
+                    "action": "drop" if target is None else "promote",
+                    "store_path": store_path,
+                    "target_store_path": "",
+                    "path": str(path),
+                    "warnings": ["This review has already been settled."],
+                }
+            result = (
+                _drop(store_path, path, record)
+                if target is None
+                else _promote(cwd, store_path, target, path, record)
+            )
+            for alias in aliases:
+                meta = records[alias]["metadata"]
+                meta["review_status"] = record["metadata"]["review_status"]
+                if result["target_store_path"]:
+                    meta["promoted_to"] = result["target_store_path"]
+            _save_queue(path, records)
+            return result
+
+    path = _resolve_store_file(cwd, review_id)
+    metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+    record = {"metadata": metadata, "body": body}
+    result = (
+        _drop(store_path, path, record)
+        if target is None
+        else _promote(cwd, store_path, target, path, record)
+    )
+    if target != review_id:
+        path.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
+    return result
+
+
+def promote_review(cwd: str, store_path: str, target_store_path: str) -> ReviewActionResult:
+    return _review_action(cwd, store_path, target_store_path)
+
+
+def drop_review(cwd: str, store_path: str) -> ReviewActionResult:
+    return _review_action(cwd, store_path, None)
+
+
 def count_pending_reviews(cwd: str) -> int:
-    return list_pending_reviews(cwd, max_results=10_000)["total"]
+    return list_pending_reviews(cwd, max_results=0)["total"]

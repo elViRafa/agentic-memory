@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 import pytest
@@ -11,10 +10,8 @@ from memory_fabric.eval._recall_fixture import RECALL_STEERING, populate_recall_
 from memory_fabric.frontmatter import dump_frontmatter
 from memory_fabric.paths import memory_store_dir
 from memory_fabric.storage import context_for_task, initialize_memory_fabric, keyword_search
-from memory_fabric.storage._shared import estimate_tokens
+from memory_fabric.storage._shared import FRAGMENT_MARKER, estimate_tokens
 from memory_fabric.storage.semantic import set_embedder
-
-_MARKER = re.compile(r"^<!-- memory-fabric:([^ ]+) -->$", re.MULTILINE)
 
 
 @pytest.fixture
@@ -26,7 +23,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     return cwd
 
 
-def _note(cwd: str, key: str, body: str, **metadata: str) -> Path:
+def _note(cwd: str, key: str, body: str, **metadata: str | list[str]) -> Path:
     path = (memory_store_dir(cwd) / key).with_suffix(".md")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dump_frontmatter({"store_path": key, **metadata}, body), encoding="utf-8")
@@ -66,7 +63,7 @@ def test_recall_status_and_passage(
     ):
         miss = context_for_task(project, query)
         assert miss["retrieval_status"] == "no_match"
-        assert _MARKER.findall(miss["text"]) == miss["included_sections"]
+        assert FRAGMENT_MARKER.findall(miss["text"]) == miss["included_sections"]
         assert all(key.startswith("local/") for key in miss["included_sections"])
         assert RECALL_STEERING in miss["text"]
         assert keyword_search(project, query) == []
@@ -126,6 +123,54 @@ def test_lifecycle_is_applied_before_current_guidance(
     assert f"store:{current}" not in {hit["section"] for hit in keyword_search(project, query)}
 
 
+@pytest.mark.parametrize("indexed", [True, False])
+def test_open_file_citations_surface_failures_and_decisions(
+    project: str, indexed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not indexed:
+        monkeypatch.setattr("memory_fabric.storage.index.sync_index", lambda cwd: None)
+    _note(
+        project,
+        "failures/landing-state",
+        "Clear the grounded latch at the end of the physics step.",
+        evidence=["src/scenes/GameScene.js:9999"],
+        review_status="stale-line",
+    )
+    _note(
+        project,
+        "architecture/decisions/physics-step",
+        "Apply the latch update after each fixed integration step.",
+        evidence=["GameScene.js"],
+    )
+    _note(
+        project,
+        "failures/other-scene",
+        "Reset the collision layer immediately.",
+        evidence=["tests/scenes/GameScene.js:14"],
+    )
+    _note(
+        project,
+        "failures/broken-scene",
+        "Discarded evidence.",
+        evidence=["src/scenes/GameScene.js:42"],
+        review_status="broken-evidence",
+    )
+
+    query = "fix jump"
+    assert context_for_task(project, query)["retrieval_status"] == "no_match"
+    file_open = str(Path(project).joinpath("src", "scenes", "GameScene.js"))
+    recalled = context_for_task(project, query, files_open=[file_open], top_k=2)
+    assert recalled["retrieval_status"] == "matched"
+    assert set(recalled["included_sections"][-2:]) == {
+        "store/architecture/decisions/physics-step",
+        "store/failures/landing-state",
+    }
+    assert "Clear the grounded latch" in recalled["text"]
+    assert "src/scenes/GameScene.js:9999" in recalled["text"]
+    assert "Reset the collision layer" not in recalled["text"]
+    assert "Discarded evidence" not in recalled["text"]
+
+
 def test_pack_metadata_tracks_exact_fit_and_dropped_fragment(
     project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -148,7 +193,7 @@ def test_pack_metadata_tracks_exact_fit_and_dropped_fragment(
     assert dropped["pack_stats"]["omitted_by_role"]["failure"] == 1
     assert "failure" not in dropped["pack_stats"]["tokens_by_role"]
     for pack in (exact, dropped):
-        assert _MARKER.findall(pack["text"]) == pack["included_sections"]
+        assert FRAGMENT_MARKER.findall(pack["text"]) == pack["included_sections"]
         assert pack["estimated_tokens"] == estimate_tokens(pack["text"])
         assert pack["pack_stats"]["estimated_tokens"] == pack["estimated_tokens"]
         assert pack["retrieval_status"] == "matched"

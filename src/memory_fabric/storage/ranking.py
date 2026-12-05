@@ -13,7 +13,8 @@ import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+WORD_PATTERN = re.compile(r"\w+", re.UNICODE)
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 
 PRIORITY_WEIGHTS = {"high": 1.0, "medium": 0.6, "low": 0.3}
 K1 = 1.2
@@ -44,11 +45,18 @@ def tokenize(text: str) -> list[str]:
     Accented languages (Portuguese ``seção``, ``importação``) survive as
     base letters so they rank at all — the same defect class as ASCII slugs.
     """
-    if not text:
-        return []
-    nfkd = unicodedata.normalize("NFKD", text)
-    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch)).casefold()
-    return _TOKEN_RE.findall(stripped)
+    return WORD_PATTERN.findall(fold_text(text))
+
+
+def fold_text(text: str) -> str:
+    if text.isascii():
+        return text.casefold()
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = _NON_ASCII.sub(
+        lambda match: "".join(ch for ch in match[0] if not unicodedata.combining(ch)),
+        decomposed,
+    )
+    return stripped.casefold()
 
 
 def slugify(text: str, max_chars: int = 60) -> str:
@@ -205,27 +213,35 @@ def bm25_scores(
 
     unique_q = list(dict.fromkeys(query_tokens))
     df: dict[str, int] = dict.fromkeys(unique_q, 0)
+    frequencies = []
     for tokens in documents:
-        seen = set(tokens)
-        for term in unique_q:
-            if term in seen:
-                df[term] += 1
+        if len(unique_q) <= 4:
+            # Built-in sequence counting keeps the short-query scan in C.
+            tf = {term: count for term in unique_q if (count := tokens.count(term))}
+        else:
+            tf = {}
+            for term in tokens:
+                if term in df:
+                    tf[term] = tf.get(term, 0) + 1
+        for term in tf:
+            df[term] += 1
+        frequencies.append(tf)
 
     avgdl = sum(len(doc) for doc in documents) / n
+    # Plus-1 RSJ IDF so a term that appears in every doc still scores.
+    weights = [
+        (term, math.log((n - df[term] + 0.5) / (df[term] + 0.5) + 1.0))
+        for term in unique_q
+        if df[term]
+    ]
     scores: list[float] = []
-    for tokens in documents:
-        tf: dict[str, int] = {}
-        for term in tokens:
-            tf[term] = tf.get(term, 0) + 1
+    for tokens, tf in zip(documents, frequencies, strict=True):
         dl = len(tokens) or 1
         score = 0.0
-        for term in unique_q:
-            n_q = df.get(term, 0)
-            if n_q == 0:
-                continue
-            # Plus-1 RSJ IDF so a term that appears in every doc still scores.
-            idf = math.log((n - n_q + 0.5) / (n_q + 0.5) + 1.0)
+        for term, idf in weights:
             freq = tf.get(term, 0)
+            if not freq:
+                continue
             denom = freq + k1 * (1.0 - b + b * dl / (avgdl or 1.0))
             if denom:
                 score += idf * (freq * (k1 + 1.0)) / denom

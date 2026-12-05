@@ -142,8 +142,8 @@ MEMORY_INSTRUCTIONS = (
     + GRACEFUL_DEGRADATION_RULE
     + """1. **NEVER use the native VS Code Copilot `memory` tool.** You MUST ONLY use the `memory-fabric` MCP tools (like `write_memory_store_tool`). The native `memory` tool writes to VS Code workspace storage, bypassing this project's memory system.
 2. **NEVER use raw file system tools** (like `create_file`, `write_to_file`, `bash`, etc.) to read or write files inside the `.ai-memory/` directory. Doing so bypasses secret scanning, token budgeting, and the Dreaming system. (Sole exception: hand-curated `role: steering` directive files — see the project directives exception in section 3.)
-3. **MANDATORY STARTUP:** You MUST call `read_combined_context_tool(cwd="<absolute project root path>")` before doing anything else at the start of a session. No exceptions — other than rule 0 above, which is the only sanctioned way out of this protocol.
-   > **MCP Resources alternative:** If your client supports MCP Resources and has auto-fetched `memory-fabric://context/<encoded-cwd>`, that context is already in your system prompt — skip the tool call.
+3. **MANDATORY STARTUP:** When Memory Fabric MCP is available (see rule 0), recall project memory on Turn 1 using the absolute project root. If the task is known, pass its summary as `query` to `read_combined_context_tool`. When you know which files are relevant, use `context_for_task_tool` with the task query and comma-separated `files_open`. If the task is still unknown, call `read_combined_context_tool(cwd=...)` for steering and maps.
+   > **MCP Resources:** If `memory-fabric://context/<encoded-cwd>` was auto-fetched, steering and maps are already available. Use task recall when you have a task query or open files.
 4. **NEVER call `dream_tool` as a substitute for saving new knowledge.** Before triggering any Dream tool, you MUST first call `write_memory_store_tool` to persist specific, isolated memories from the current session (e.g., bugs fixed, features built, architecture decisions). Dreaming consolidates existing memory — it does NOT capture new knowledge.
 5. **MANDATORY SESSION END:** Before your final response in a session, you MUST call `write_session_journal_tool` to log what was accomplished. Skip ONLY for trivial Q&A sessions with no code changes, decisions, or debugging.
 
@@ -331,7 +331,7 @@ THIN_CURSOR_RULE = (
 """
     + GRACEFUL_DEGRADATION_RULE
     + """
-1. **Startup:** call `read_combined_context_tool(cwd="<absolute project root>")` unless the MCP Resource `memory-fabric://context/<encoded-cwd>` was already auto-fetched. Skip a second dump.
+1. **Startup:** pass the known Turn-1 task as `query` to `read_combined_context_tool` with the absolute project root. Use `context_for_task_tool` with the query and comma-separated `files_open` when files are known. When the task is unknown, load steering and maps with `read_combined_context_tool(cwd=...)` unless the context resource was already auto-fetched.
 2. **Writes:** use `write_memory_store_tool` for facts. Never raw file tools into `.ai-memory/` (except hand-curated `role: steering` directives). With Cursor hooks installed (`ai-memory install --client cursor --with-hooks`), raw store writes are denied and redirected here.
 3. **Retrieval:** `keyword_search_tool` for a sentence or a keyword (content words, one hit per file); `context_for_task_tool` to pack a file into a token budget; `read_memory_store_tool` for a full file. Do not re-dump combined context mid-session.
 4. **Session end:** `write_session_journal_tool` before the last response (skip only trivial Q&A).
@@ -365,6 +365,7 @@ def build_agent_router_skill() -> str:
         "Use the cheapest channel that answers the question.\n\n"
         "| Question | Where |\n"
         "|---|---|\n"
+        "| What should I recall on Turn 1? | Pass the task as `query` to `read_combined_context_tool`, or use `context_for_task_tool` with the query and comma-separated `files_open` when files are known |\n"
         "| What is the golden rule / naming / test layout? | Project directives (always-on) and `docs/guidelines/` |\n"
         "| Why did we choose this? ADR, reversal, known failure | `keyword_search_tool` for a sentence or keyword (one hit per file); `context_for_task_tool` to pack the file; `read_memory_store_tool` for the full file |\n"
         "| How does this function run? call graph | Code-graph / repo search tools — not memory |\n"

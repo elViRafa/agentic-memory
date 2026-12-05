@@ -1,12 +1,13 @@
 ---
 store_path: architecture/decisions/cursor-hooks-now-viable
 title: "Cursor lifecycle hooks are no longer blocked — adapter is viable"
-summary: "Cursor lifecycle hooks are no longer blocked — adapter is viable"
+summary: "`client_hooks.py` (docstring lines 12-23) and `ROADMAP_CAPTURE_HOOKS.md` 2.1 both record Cursor as **held** because SessionStart context injection had an open upstream bug"
 priority: high
 tags: [cursor, hooks, capture, client-hooks, decision]
 schema_version: 1.3
-last_updated: "2026-08-15T10:30:51-04:00"
-evidence: ["src/memory_fabric/client_hooks.py:46", "src/memory_fabric/cli.py:584"]
+last_updated: "2026-12-05T09:42:17-03:00"
+evidence: ["src/memory_fabric/client_hooks.py:520", "src/memory_fabric/cli/_workspace.py:83", "src/memory_fabric/_cursor_hooks.py:145"]
+valid_from: "2026-12-05T09:42:17-03:00"
 ---
 
 `client_hooks.py` (docstring lines 12-23) and `ROADMAP_CAPTURE_HOOKS.md` 2.1 both record Cursor as **held** because SessionStart context injection had an open upstream bug. **That is now stale.** Verified 2026-08-15 against Cursor's current hooks documentation.
@@ -33,3 +34,5 @@ Adding the adapter is contained: one `HookAdapter` entry in `HOOK_ADAPTERS` (`cl
 Design rule: fail **open** on hook error so memory bookkeeping can never wedge a session, and scope the write matcher to exclude hand-curated steering files.
 
 Planned as phase R2 of `ROADMAP_IMPROVE_REAL_USAGE.md`.
+
+The implemented Cursor adapter is registered in `client_hooks.py` and installed by `_cursor_hooks.py`. The Cursor `session-start` response is handled by `cli/_workspace.py` after the CLI package split.

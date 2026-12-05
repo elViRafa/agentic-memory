@@ -119,9 +119,10 @@ def profile_sequence(search, index, run_query) -> dict[str, float]:
         return wrapper
 
     with ExitStack() as stack:
+        row_loader = "load_search_rows" if hasattr(index, "load_search_rows") else "load_rows"
         stages = [
             (index, "sync_index", "index_sync"),
-            (index, "load_rows", "row_loading"),
+            (index, row_loader, "row_loading"),
             (search, "tokenize", "tokenization"),
         ]
         if hasattr(search, "_rank_notes"):
@@ -177,7 +178,7 @@ def measure(project: Path, *, semantic_enabled: bool) -> dict:
         "cold_ms": round(run_query(QUERIES[0]), 3),
     }
     if semantic_enabled:
-        if semantic._fastembed_model is None:
+        if not semantic.semantic_available():
             raise RuntimeError("FastEmbed did not load the embedding model")
         report["fastembed"] = version("fastembed")
         report["model"] = os.getenv(

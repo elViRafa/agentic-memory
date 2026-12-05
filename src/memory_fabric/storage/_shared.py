@@ -17,6 +17,10 @@ from typing import Any
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.paths import local_memory_dir, memory_store_dir
 
+FRAGMENT_MARKER = re.compile(
+    r"^<!-- memory-fabric:([^\s]+)(?: \| [^\r\n]*?)? -->[ \t]*\r?$", re.MULTILINE
+)
+
 SECTION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 STORE_PATH_SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}  # contiguous 0-2 mapping
@@ -234,14 +238,26 @@ def _iter_markdown_files(root: Path) -> Iterable[Path]:
 _IGNORED_LOCAL_MEMORY_DIRS = frozenset({"private", "snapshots", "evals", "candidates"})
 
 
-def _is_ignored_local_memory_path(memory_dir: Path, path: Path) -> bool:
+def _is_generated_review_map(memory_dir: Path, path: Path) -> bool:
+    return path.name == "reviews.md" and path.parent == memory_dir and _is_generated_file(path)
+
+
+def _is_ignored_local_memory_path(
+    memory_dir: Path, path: Path, *, include_legacy_reviews: bool = False
+) -> bool:
     try:
         relative_parts = path.relative_to(memory_dir).parts
     except ValueError:
         return False
     if path.name == "consolidated_memory.md":
         return True
-    return bool(_IGNORED_LOCAL_MEMORY_DIRS.intersection(relative_parts))
+    return bool(_IGNORED_LOCAL_MEMORY_DIRS.intersection(relative_parts)) or (
+        not include_legacy_reviews
+        and (
+            relative_parts[:2] == ("memory-store", "reviews")
+            or _is_generated_review_map(memory_dir, path)
+        )
+    )
 
 
 def _is_generated_store_index(memory_dir: Path, path: Path) -> bool:

@@ -134,7 +134,7 @@ class WritePathGuardTests(unittest.TestCase):
             self.assertFalse(is_timestamp_summary(str(metadata.get("summary") or "")))
             self.assertIn("Allowlist", str(metadata.get("summary") or ""))
 
-    def test_complete_path_is_stored_low(self) -> None:
+    def test_complete_path_respects_explicit_priority(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             initialize_memory_fabric(temp)
             result = write_memory_store(
@@ -144,12 +144,12 @@ class WritePathGuardTests(unittest.TestCase):
                 title="Corpus S3 complete",
                 priority="high",
             )
-            self.assertTrue(any("-complete" in w for w in result["warnings"]))
+            self.assertTrue(result["changed"])
             path = (
                 Path(temp) / ".ai-memory" / "memory-store" / "pretraining" / "corpus-s3-complete.md"
             )
             metadata, _body = parse_frontmatter(path.read_text(encoding="utf-8"))
-            self.assertEqual(metadata.get("priority"), "low")
+            self.assertEqual(metadata.get("priority"), "high")
 
     def test_high_inflation_warns_on_write(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -169,7 +169,7 @@ class WritePathGuardTests(unittest.TestCase):
                 priority="high",
             )
             self.assertTrue(any("already priority=high" in w for w in result["warnings"]))
-            self.assertTrue(any("handoff files still exist" in w for w in result["warnings"]))
+            self.assertTrue(any("Unscoped open handoff(s)" in w for w in result["warnings"]))
 
 
 class QueryPackAndRetrieveTests(unittest.TestCase):

@@ -321,6 +321,15 @@ class DiaryAnalyzeResult(TypedDict):
     message: str
 
 
+class DiaryPruneResult(TypedDict):
+    """Preview of plausible ephemeral projects or results of a targeted prune."""
+
+    ok: bool
+    candidates: dict[str, int]
+    removed_events: int
+    warnings: list[str]
+
+
 class MapsRegenResult(TypedDict):
     """Result of regenerating root map sections from the memory-store tree."""
 

@@ -150,10 +150,13 @@ _STOPWORDS = frozenset(
 def query_tokens(query: str) -> tuple[list[str], list[str]]:
     """Return ``(all folded tokens, content tokens)`` with stopwords removed."""
     tokens = tokenize(query)
-    content = list(
+    return tokens, content_tokens(tokens)
+
+
+def content_tokens(tokens: list[str]) -> list[str]:
+    return list(
         dict.fromkeys(token for token in tokens if token not in _STOPWORDS and len(token) >= 2)
     )
-    return tokens, content
 
 
 def identifiers(terms: list[str]) -> set[str]:
@@ -175,10 +178,12 @@ def topical_match(terms: list[str], exact: set[str], words: set[str], stem: str)
 def evidence_state(key: str, review_status: str, successor: str, role: str) -> EvidenceState:
     if successor.strip():
         return "closed"
-    if review_status.strip().lower() == "broken-evidence":
+    status = review_status.strip().lower()
+    if status == "broken-evidence":
         return "broken"
-    resolved_role = role_for_section_key(key, role=role)
-    if not review_status_penalty(review_status, role=resolved_role):
+    if status == "stale" and not review_status_penalty(
+        status, role=role_for_section_key(key, role=role)
+    ):
         return "historical"
     return "current"
 
@@ -227,6 +232,42 @@ def open_file_reference(text: str, files: list[str]) -> str:
                 or reference.endswith("/" + file)
             ):
                 return reference
+    return ""
+
+
+_EVIDENCE_LINE = re.compile(r":\d+$")
+_STORE_PREFIX = ".ai-memory/memory-store/"
+
+
+def normalized_file_reference(path: str, root: str) -> str:
+    path = _EVIDENCE_LINE.sub("", path.strip().replace("\\", "/").casefold())
+    return path.removeprefix("./").removeprefix(root + "/")
+
+
+def evidence_file_reference(evidence: object, files: set[str], root: str) -> str:
+    """Match structured citations without confusing two qualified paths."""
+    if not files or not isinstance(evidence, list):
+        return ""
+    for citation in evidence:
+        if not isinstance(citation, str):
+            continue
+        path = normalized_file_reference(citation, root)
+        if path.startswith("store:"):
+            key = path.removeprefix("store:").removesuffix(".md")
+            path = f"{_STORE_PREFIX}{key}.md"
+        if not path or ":" in path or path.startswith(("~/", "//")):
+            continue
+        for file in files:
+            if path == file:
+                return citation
+            if ("/" not in path or "/" not in file) and path.rsplit("/", 1)[-1] == file.rsplit(
+                "/", 1
+            )[-1]:
+                return citation
+            if file.startswith(_STORE_PREFIX):
+                key = file.removeprefix(_STORE_PREFIX).removesuffix(".md")
+                if path in (key, f"memory-store/{key}.md"):
+                    return citation
     return ""
 
 

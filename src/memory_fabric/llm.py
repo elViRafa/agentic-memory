@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import urllib.error
-import urllib.request
 from typing import Any
 
 
@@ -306,6 +304,8 @@ def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
 def _http_post(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
     import random
     import time
+    import urllib.error
+    import urllib.request
 
     # Log the request
     sanitized_headers = _sanitize_headers(headers)

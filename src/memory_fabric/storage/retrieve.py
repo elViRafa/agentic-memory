@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,12 +10,14 @@ from typing import Any
 from memory_fabric.contracts import ContextBundle
 from memory_fabric.diary.roles import classify_role
 from memory_fabric.frontmatter import FrontmatterError, parse_frontmatter
-from memory_fabric.paths import local_memory_dir
+from memory_fabric.paths import local_memory_dir, project_root
 from memory_fabric.storage._evidence import (
     EvidenceState,
     current_successor,
+    evidence_file_reference,
     evidence_state,
     identifiers,
+    normalized_file_reference,
     note_rank_text,
     open_file_reference,
     query_passage,
@@ -28,6 +31,7 @@ from memory_fabric.storage._shared import (
     _read_memory_path,
     estimate_tokens,
 )
+from memory_fabric.storage.close import role_for_section_key
 from memory_fabric.storage.context import (
     _collect_sections_from_index,
     _file_share_cap_tokens,
@@ -39,6 +43,7 @@ from memory_fabric.storage.context import (
     _with_pack_stats,
 )
 from memory_fabric.storage.ranking import blended_score, bm25_scores, tokenize
+from memory_fabric.storage.related import distinct_repos, load_related_repos
 
 _DEFAULT_K = 8
 
@@ -57,6 +62,8 @@ def context_for_task(
     files_open: list[str] | None = None,
     max_tokens: int | None = None,
     top_k: int = _DEFAULT_K,
+    *,
+    include_related: bool = False,
 ) -> ContextBundle:
     """Return always-on steering and relevant evidence within the task budget."""
     max_tokens = _resolve_token_budget(max_tokens)
@@ -70,7 +77,16 @@ def context_for_task(
     candidates, index_used = _task_candidates(cwd, memory_dir, warnings)
     candidates = [item for item in candidates if item["key"] not in steering_keys]
     terms = query_tokens(query)[1]
-    ranked = _rank_candidates(candidates, terms, files_open or [])
+    root = project_root(cwd).as_posix().rstrip("/").casefold()
+    ranked = _rank_candidates(candidates, terms, files_open or [], root)
+    if include_related:
+        for repo in distinct_repos(load_related_repos(cwd, warnings)):
+            linked = _scan_task_candidates(repo.notes(), warnings)
+            for item in linked:
+                item["source"] = repo.label
+            candidates.extend(linked)
+            ranked.extend(_rank_candidates(linked, terms, [], repo.root.as_posix().casefold()))
+        ranked.sort(key=lambda item: (item["state"] == "current", item["score"]), reverse=True)
     cap = _file_share_cap_tokens(max_tokens)
     delivered: list[_TaskFragment] = []
     eligible = False
@@ -91,7 +107,7 @@ def context_for_task(
     included = [*steering_keys, *(fragment.key for fragment in delivered)]
     included_keys = set(included)
     priority_by_key = {
-        item["key"]: str(item["metadata"].get("priority") or "medium") for item in candidates
+        _display_key(item): str(item["metadata"].get("priority") or "medium") for item in candidates
     }
     for fragment in delivered:
         if fragment.excerpt:
@@ -136,10 +152,19 @@ def _task_candidates(
     if indexed is not None:
         return [item for item in indexed if classify_role(item["key"]) != "map"], True
 
+    paths = (
+        path
+        for path in _iter_markdown_files(memory_dir)
+        if not _is_ignored_local_memory_path(memory_dir, path)
+    )
+    return _scan_task_candidates(paths, warnings), False
+
+
+def _scan_task_candidates(paths: Iterable[Path], warnings: list[str]) -> list[dict[str, Any]]:
     candidates = []
     seen: set[str] = set()
-    for path in _iter_markdown_files(memory_dir):
-        if _is_ignored_local_memory_path(memory_dir, path) or _is_steering_file(path):
+    for path in paths:
+        if _is_steering_file(path):
             continue
         section, metadata, body, warning = _read_memory_path(path)
         if warning:
@@ -157,7 +182,11 @@ def _task_candidates(
                 "path": path,
             }
         )
-    return candidates, False
+    return candidates
+
+
+def _display_key(item: dict[str, Any]) -> str:
+    return f"{item['source']} {item['key']}" if item.get("source") else str(item["key"])
 
 
 def _lifecycle(key: str, metadata: dict[str, Any]) -> tuple[EvidenceState, str]:
@@ -171,8 +200,10 @@ def _lifecycle(key: str, metadata: dict[str, Any]) -> tuple[EvidenceState, str]:
 
 
 def _rank_candidates(
-    candidates: list[dict[str, Any]], terms: list[str], files: list[str]
+    candidates: list[dict[str, Any]], terms: list[str], files: list[str], root: str
 ) -> list[dict[str, Any]]:
+    open_paths = {normalized_file_reference(path, root) for path in files}
+    open_paths.discard("")
     docs = [tokenize(item["rank_text"]) for item in candidates]
     scores = bm25_scores(terms, docs)
     exact = identifiers(terms)
@@ -190,28 +221,34 @@ def _rank_candidates(
         state, successor = lifecycle[key]
         if state == "broken":
             continue
-        reference = (
-            open_file_reference(item["rank_text"], files)
-            if key.startswith("store/failures/")
-            else ""
-        )
-        topical = topical_match(terms, exact, set(words), item["path"].stem)
-        if not topical and (not reference or state == "historical"):
-            continue
         meta = item["metadata"]
-        score = blended_score(
-            raw,
-            str(meta.get("priority") or "medium"),
-            str(meta.get("last_updated") or ""),
-            key=key,
-            query_present=True,
-            role=str(meta.get("role") or "") or None,
-        ) + (2.0 if reference else 0.0)
+        role = role_for_section_key(key, role=str(meta.get("role") or ""))
+        reference = open_file_reference(item["rank_text"], files) if role == "failure" else ""
+        evidence = ""
+        if role in {"failure", "decisions"} or "/decisions/" in key:
+            evidence = evidence_file_reference(meta.get("evidence"), open_paths, root)
+        topical = topical_match(terms, exact, set(words), item["path"].stem)
+        if not topical and (not (reference or evidence) or state == "historical"):
+            continue
+        file_boost = 3.0 if evidence else (2.0 if reference else 0.0)
+        score = (
+            blended_score(
+                raw,
+                str(meta.get("priority") or "medium"),
+                str(meta.get("last_updated") or ""),
+                key=key,
+                query_present=True,
+                role=str(meta.get("role") or "") or None,
+            )
+            + file_boost
+        )
         ranked[key] = {
             **item,
             "score": score,
             "state": state,
             "reference": "" if topical else reference,
+            "evidence_reference": evidence,
+            "topical": topical,
         }
 
         if state == "closed":
@@ -246,25 +283,35 @@ def _task_fragment(
     if state != item["state"]:
         return None, False
 
-    label = ""
+    key = _display_key(item)
+    source = item.get("source", "")
+    label = f"{source}\n\n" if source else ""
     if state == "closed":
         text = f"Historical lead (closed). `{key}` closed by `{successor}`."
-        if estimate_tokens(text) > cap:
+        fragment = _format_fragment(key, text, metadata)
+        if estimate_tokens(fragment) > cap:
             return None, True
-        return _TaskFragment(key, _format_fragment(key, text), state), True
+        return _TaskFragment(key, fragment, state), True
 
     if state == "historical":
-        label = "Historical lead (stale). Verify before applying.\n\n"
+        label += "Historical lead (stale). Verify before applying.\n\n"
     elif predecessor := item.get("predecessor"):
-        label = f"Successor to `{predecessor}`.\n\n"
+        label += f"Successor to `{predecessor}`.\n\n"
 
-    text = label + raw.strip()
-    if estimate_tokens(text) <= cap:
-        return _TaskFragment(key, _format_fragment(key, text), state), True
+    if citation := item.get("evidence_reference"):
+        evidence = metadata.get("evidence")
+        if isinstance(evidence, list) and citation in evidence:
+            label += f"Evidence: `{citation}`.\n\n"
+        elif not (item.get("topical") or item["reference"]):
+            return None, False
+
+    fragment = _format_fragment(key, label + body.strip(), metadata)
+    if estimate_tokens(fragment) <= cap:
+        return _TaskFragment(key, fragment, state), True
 
     # Account for the source line before choosing how much of the passage fits.
     first_line = raw[: len(raw) - len(body)].count("\n")
-    char_limit = 3 * cap + 2
+    char_limit = 3 * cap + 2 - len(_format_fragment(key, "", metadata)) - 1
     number, passage = query_passage(body, terms, char_limit, reference=item["reference"])
     source = f"{label}Source: `{key}`, line {first_line + number}.\n\n"
     if len(passage) + len(source) > char_limit:
@@ -274,4 +321,4 @@ def _task_fragment(
     if not passage:
         return None, True
     text = source + passage
-    return _TaskFragment(key, _format_fragment(key, text), state, excerpt=True), True
+    return _TaskFragment(key, _format_fragment(key, text, metadata), state, excerpt=True), True

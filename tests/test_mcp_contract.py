@@ -19,10 +19,8 @@ its own (non-nullable) schema. `tests/test_contracts.py`'s direct
 because pydantic's native TypedDict validation (used there) differs from the
 hand-built BaseModel FastMCP uses for a tool's top-level return type.
 
-These tests use `mcp.shared.memory.create_connected_server_and_client_session`
-to run a real `ClientSession` against the real server over in-memory
-duplex streams — no subprocess, no network, but the full JSON-RPC-shaped
-request/response/validation pipeline a real MCP client exercises.
+The suite uses the SDK's real in-memory client and checks the common wire
+fields. The transport tests separately exercise stdio and SSE.
 """
 
 from __future__ import annotations
@@ -37,15 +35,9 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
-try:
-    from mcp.client.session import ClientSession
-    from mcp.shared.memory import create_connected_server_and_client_session
-
-    HAS_MCP = True
-except ImportError:  # pragma: no cover - core-only install
-    HAS_MCP = False
-
 from memory_fabric import server as server_module
+
+HAS_MCP = server_module.mcp is not None
 
 T = TypeVar("T")
 
@@ -67,21 +59,34 @@ def async_test(fn: Callable[..., Coroutine[Any, Any, T]]) -> Callable[..., T]:
 
 
 @asynccontextmanager
-async def mcp_session() -> AsyncIterator[ClientSession]:
+async def mcp_session(client_info=None, mode: str = "legacy") -> AsyncIterator[Any]:
     assert server_module.mcp is not None
-    async with create_connected_server_and_client_session(server_module.mcp) as session:
-        yield session
+    if server_module.SDK_MAJOR == 2:
+        from mcp import Client
+
+        async with Client(server_module.mcp, client_info=client_info, mode=mode) as client:
+            yield client
+    else:
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(
+            server_module.mcp, client_info=client_info
+        ) as session:
+            yield session
 
 
 def structured(result: Any) -> dict[str, Any]:
-    """Unwrap a successful CallToolResult's structuredContent, asserting it's present."""
-    assert not result.isError, f"expected success, got isError=True: {result.content}"
-    assert result.structuredContent is not None
-    return result.structuredContent
+    """Unwrap a successful result using the common wire field names."""
+    fields = result.model_dump(by_alias=True)
+    assert not fields["isError"], f"expected success, got isError=True: {result.content}"
+    assert fields["structuredContent"] is not None
+    return fields["structuredContent"]
 
 
 def error_text(result: Any) -> str:
-    assert result.isError, "expected isError=True, got a successful result"
+    assert result.model_dump(by_alias=True)["isError"], (
+        "expected isError=True, got a successful result"
+    )
     return " ".join(getattr(block, "text", "") for block in result.content)
 
 
@@ -226,8 +231,7 @@ class ToolContractTests(unittest.TestCase):
                 result = await session.call_tool(
                     "keyword_search_tool", {"cwd": tmp, "query": "OAuth2"}
                 )
-                self.assertFalse(result.isError)
-                self.assertIsInstance(result.structuredContent, dict)
+                self.assertIsInstance(structured(result), dict)
 
                 bad = await session.call_tool(
                     "keyword_search_tool", {"cwd": str(Path(tmp) / "nope"), "query": "x"}

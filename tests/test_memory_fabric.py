@@ -1747,14 +1747,14 @@ class MemoryFabricTests(unittest.TestCase):
         import memory_fabric.server as server
 
         self.assertIsNotNone(server.mcp)
-        low = getattr(server.mcp, "_mcp_server", None)
+        low = getattr(server.mcp, "_mcp_server", server.mcp)
         self.assertIsNotNone(low)
         self.assertEqual(low.version, __version__)
 
     def test_server_main_stdio(self) -> None:
         import memory_fabric.server as server
 
-        with mock.patch.object(server.FastMCP, "run") as mock_run:
+        with mock.patch.object(server.mcp, "run") as mock_run:
             code = server.main(["--transport", "stdio"])
             self.assertEqual(code, 0)
             mock_run.assert_called_once_with(transport="stdio")
@@ -1762,7 +1762,22 @@ class MemoryFabricTests(unittest.TestCase):
     def test_server_main_sse(self) -> None:
         import memory_fabric.server as server
 
-        with mock.patch.object(server.FastMCP, "run") as mock_run:
+        if server.SDK_MAJOR == 2:
+            with mock.patch.object(server.mcp, "run") as mock_run:
+                self.assertEqual(
+                    server.main(["--transport", "sse", "--port", "8888", "--allow-all-origins"]), 0
+                )
+                options = mock_run.call_args.kwargs
+                self.assertEqual(
+                    (options["transport"], options["host"], options["port"]),
+                    ("sse", "127.0.0.1", 8888),
+                )
+                self.assertFalse(options["transport_security"].enable_dns_rebinding_protection)
+                self.assertEqual(options["transport_security"].allowed_hosts, ["*"])
+                self.assertEqual(options["transport_security"].allowed_origins, ["*"])
+            return
+
+        with mock.patch.object(server.mcp, "run") as mock_run:
             orig_host = server.mcp.settings.host
             orig_port = server.mcp.settings.port
             orig_enable = server.mcp.settings.transport_security.enable_dns_rebinding_protection
@@ -2029,19 +2044,24 @@ class MemoryStoreTests(unittest.TestCase):
     def test_store_write_redacts_secrets(self) -> None:
         from memory_fabric.storage import write_memory_store
 
+        path_ref = r"artifacts\ExportV1ForSearchSermonsPipelineRegressionFixture"
+        credential = "abcde/Q2sW4xY6nT8uP0rV3mH9kL7fA1dC5jB2gE4zXW"
         with tempfile.TemporaryDirectory() as temp:
             initialize_memory_fabric(temp)
             result = write_memory_store(
                 temp,
                 store_path="config/api-keys",
-                content="OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz1234567890",
+                content=f"OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz1234567890\n"
+                f"Artifact: {path_ref}\n\n({credential})",
             )
 
-            self.assertGreater(result["redactions"], 0)
+            self.assertGreaterEqual(result["redactions"], 2)
             path = Path(result["path"])
             text = path.read_text(encoding="utf-8")
             self.assertIn("[REDACTED_SECRET]", text)
             self.assertNotIn("sk-abcdefghijklmnopqrstuvwxyz1234567890", text)
+            self.assertIn(path_ref, text)
+            self.assertNotIn(credential, text)
 
     def test_store_read_returns_content_and_metadata(self) -> None:
         from memory_fabric.storage import read_memory_store, write_memory_store

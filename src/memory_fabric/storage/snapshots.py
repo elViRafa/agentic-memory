@@ -60,7 +60,7 @@ def create_snapshot(cwd: str, name: str | None = None) -> str:
         snapshot_name = snapshot_dir.name
     snapshot_dir.mkdir(parents=True, exist_ok=False)
     for path in _iter_markdown_files(memory_dir):
-        if _is_ignored_local_memory_path(memory_dir, path):
+        if _is_ignored_local_memory_path(memory_dir, path, include_legacy_reviews=True):
             continue
         relative = path.relative_to(memory_dir)
         target = snapshot_dir / relative
