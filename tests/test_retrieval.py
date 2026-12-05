@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -72,6 +74,27 @@ class RankingUnitTests(unittest.TestCase):
 
 
 class BudgetHonestyTests(unittest.TestCase):
+    def test_cap_section_text_67_char_summary_at_80_token_budget(self) -> None:
+        # Keep a timeout outside the packer so the old fixed point fails the test.
+        probe = """
+from memory_fabric.storage._shared import estimate_tokens
+from memory_fabric.storage.context import _cap_section_text, _file_share_cap_tokens
+
+cap = _file_share_cap_tokens(80)
+for length in range(67, 94):
+    summary = {"summary": "s" * (length - len("Summary: \\n\\n"))}
+    text, truncated = _cap_section_text("body " * 200, summary, cap)
+    assert truncated and text.endswith("[truncated]\\n")
+    assert estimate_tokens(text) <= cap, (length, estimate_tokens(text), cap)
+
+for cap in (0, 1, 4, 24, 25, 30, 100):
+    for body in ("a" * 95, "line one\\n" + "z" * 300, "line\\n" * 100):
+        text, _ = _cap_section_text(body, {}, cap)
+        assert estimate_tokens(text) <= cap, (cap, text)
+"""
+        env = {**os.environ, "MEMORY_FABRIC_FILE_SHARE_CAP": "0.25"}
+        subprocess.run([sys.executable, "-c", probe], check=True, timeout=10, env=env)
+
     def test_bundle_never_exceeds_budget_on_varied_store_sizes(self) -> None:
         for n_files in (10, 50):
             with self.subTest(n=n_files), tempfile.TemporaryDirectory() as temp:
@@ -384,6 +407,72 @@ class SemanticSearchTests(unittest.TestCase):
             sections = [r["section"] for r in results]
             self.assertNotIn("store:decisions/jwt-auth", sections)
 
+    def test_document_embeddings_reuse_and_refresh(self) -> None:
+        from memory_fabric.storage.index import close_quietly, sync_index
+        from memory_fabric.storage.semantic import set_embedder
+
+        query = "Which components keep sessions active?"
+        options = {"MEMORY_FABRIC_SEMANTIC": "1"}
+        calls: list[list[str]] = []
+
+        def embed(texts: list[str]) -> list[list[float]]:
+            calls.append(list(texts))
+            return [[1.0, 0.0] for _ in texts]
+
+        with mock.patch.dict(os.environ, options), tempfile.TemporaryDirectory() as temp:
+            for key, body in (("one", "sessions active"), ("two", "hot standby")):
+                _write_store_file(temp, f"notes/{key}", body)
+            set_embedder(embed, model="fixture-a")
+            self.assertTrue(keyword_search(temp, query))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls[1]), 2)
+
+            calls.clear()
+            # Simulate opening a v4 cache whose document vectors are already warm.
+            conn = sync_index(temp)
+            assert conn is not None
+            try:
+                with conn:
+                    conn.execute("ALTER TABLE files DROP COLUMN evidence")
+                    conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+            finally:
+                close_quietly(conn)
+            set_embedder(None)
+            set_embedder(embed, model="fixture-a")
+            self.assertTrue(keyword_search(temp, query))
+            self.assertEqual(calls, [[query]])
+
+            calls.clear()
+            _write_store_file(temp, "notes/two", "updated standby")
+            self.assertTrue(keyword_search(temp, query))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls[1]), 1)
+            self.assertIn("updated standby", calls[1][0])
+
+            calls.clear()
+            set_embedder(embed, model="fixture-b")
+            self.assertTrue(keyword_search(temp, query))
+            self.assertEqual(len(calls[1]), 2)
+
+            calls.clear()
+            (Path(temp) / ".ai-memory/memory-store/notes/two.md").unlink()
+            self.assertTrue(keyword_search(temp, query))
+            self.assertEqual(calls, [[query]])
+            conn = sync_index(temp)
+            assert conn is not None
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0], 2)
+            finally:
+                close_quietly(conn)
+
+            def unavailable(_texts: list[str]) -> list[list[float]]:
+                return []
+
+            set_embedder(unavailable, model="fixture-b")
+            self.assertEqual(
+                keyword_search(temp, query), keyword_search(temp, query, semantic=False)
+            )
+
     def test_paraphrase_hit_with_embedder_and_exact_still_wins(self) -> None:
         from memory_fabric.storage.semantic import set_embedder
 
@@ -447,6 +536,46 @@ class MapsFirstAndRetrieveTests(unittest.TestCase):
             ]
             self.assertEqual(store_bodies, [])
             self.assertFalse(any("episodic/commits" in s for s in bundle["included_sections"]))
+
+    def test_startup_uses_store_index_only_without_category_maps(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            memory = Path(temp) / ".ai-memory"
+            store = memory / "memory-store"
+            store.mkdir(parents=True)
+            (store / "index.md").write_text(
+                dump_frontmatter({"store_path": "index"}, "# Store index"),
+                encoding="utf-8",
+            )
+            self.assertIn("store/index", read_combined_context(temp)["included_sections"])
+            metadata = {
+                "section": "architecture",
+                "priority": "high",
+                "last_updated": "2026-12-03T10:00:00-03:00",
+                "summary_hash": "internal-checksum",
+            }
+            path = memory / "architecture.md"
+            original = dump_frontmatter(metadata, "# Architecture")
+            path.write_text(original, encoding="utf-8")
+            pack = read_combined_context(temp)
+            self.assertIn("local/architecture", pack["included_sections"])
+            self.assertNotIn("store/index", pack["included_sections"])
+            self.assertIn("local/architecture | priority=high | updated=2026-12-03", pack["text"])
+            self.assertNotIn("internal-checksum", pack["text"])
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_pack_checks_smaller_sections_after_a_section_does_not_fit(self) -> None:
+        from memory_fabric.storage.context import _pack_sections
+
+        sections = [
+            {"key": f"local/{name}", "text": body, "metadata": {}}
+            for name, body in [("large", "x" * 900), ("small", "Keep this.")]
+        ]
+        fragments: list[str] = []
+        included: list[str] = []
+        omitted: list[str] = []
+        _pack_sections(sections, 105, 4000, fragments, included, omitted, [])
+        self.assertEqual(included, ["local/small"])
+        self.assertEqual(omitted, ["local/large"])
 
     def test_full_startup_mode_can_include_store_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -609,6 +738,42 @@ class HookGuardTests(unittest.TestCase):
 
 
 class SentenceProbeTests(unittest.TestCase):
+    def test_cached_bodies_match_scan_after_edits_and_deletions(self) -> None:
+        from memory_fabric.eval._retrieval_probe import _probe_store_bodies
+        from memory_fabric.paths import memory_store_dir
+        from memory_fabric.storage.index import close_quietly, load_store_bodies, sync_index
+
+        with tempfile.TemporaryDirectory() as temp:
+            initialize_memory_fabric(temp)
+            store = memory_store_dir(temp)
+            path = store / "frontend" / "zones.md"
+
+            def indexed_store_bodies() -> list[tuple[Path, str]] | None:
+                conn = sync_index(temp)
+                assert conn is not None
+                try:
+                    return load_store_bodies(conn, store.parent)
+                finally:
+                    close_quietly(conn)
+
+            _write_store_file(temp, "frontend/zones", "dashboard\n\nfilter\n")
+            _write_store_file(temp, "reviews/legacy", "Draft proposal.\n")
+            self.assertEqual(indexed_store_bodies(), list(_probe_store_bodies(store)))
+            _write_store_file(temp, "frontend/zones", "cadastro\n\nconciliação\n")
+            self.assertEqual(indexed_store_bodies(), list(_probe_store_bodies(store)))
+            path.unlink()
+            self.assertEqual(indexed_store_bodies(), [])
+
+    def test_adjacency_respects_accents_punctuation_and_line_breaks(self) -> None:
+        from memory_fabric.eval.memory_quality import _adjacent_word_pairs
+        from memory_fabric.storage.ranking import fold_text
+
+        text = fold_text("Seção\timportação\nimportação, cadastro\ncadastro\nseção")
+        self.assertEqual(
+            _adjacent_word_pairs(text, {"secao", "importacao", "cadastro"}),
+            {("secao", "importacao")},
+        )
+
     def test_words_on_separate_lines_pass(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             initialize_memory_fabric(temp)
@@ -702,7 +867,7 @@ class SkipDumpAndCursorInstallTests(unittest.TestCase):
             self.assertTrue(any("Skipped full startup dump" in w for w in bundle["warnings"]))
 
     def test_cursor_hooks_install(self) -> None:
-        from memory_fabric.client_hooks import install_hooks
+        from memory_fabric.client_hooks import _cursor_hook_is_managed, install_hooks
 
         with tempfile.TemporaryDirectory() as temp:
             result = install_hooks(temp, "cursor")
@@ -715,13 +880,14 @@ class SkipDumpAndCursorInstallTests(unittest.TestCase):
             self.assertIn("sessionStart", hooks)
             self.assertIn("stop", hooks)
             stop_cmd = hooks["stop"][0]["command"]
-            self.assertIn("guard-journal", stop_cmd)
-            self.assertIn("--if-index-stale", stop_cmd)
+            self.assertTrue(_cursor_hook_is_managed(hooks["stop"][0], "cursor-stop"))
+            self.assertNotIn("|| true", stop_cmd)
+            self.assertNotIn("# memory-fabric-managed", stop_cmd)
             self.assertIn("preToolUse", hooks)
             self.assertIn("beforeReadFile", hooks)
             self.assertIn("preCompact", hooks)
             self.assertEqual(hooks["stop"][0]["loop_limit"], 5)
-            self.assertIn("hook-guard", hooks["preToolUse"][0]["command"])
+            self.assertTrue(_cursor_hook_is_managed(hooks["preToolUse"][0], "cursor-guard"))
 
 
 if __name__ == "__main__":

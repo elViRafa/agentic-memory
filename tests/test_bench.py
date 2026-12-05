@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from memory_fabric.cli import main
+from memory_fabric.diary import approve, diary_dir, is_approved
 from memory_fabric.eval.bench import _score_task, run_coding_memory_benchmark
 from memory_fabric.storage import initialize_memory_fabric, write_memory_store
 
@@ -57,6 +59,17 @@ class CodingMemoryBenchmarkTests(unittest.TestCase):
     def test_cli_builtin_exits_zero(self) -> None:
         code = main(["bench", "--json"])
         self.assertEqual(code, 0)
+
+    def test_benchmark_omits_events_even_with_an_approved_diary(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"MEMORY_FABRIC_HOME": home, "MEMORY_FABRIC_DIARY": "1"}),
+        ):
+            approve(confirmed=True)
+            self.assertTrue(is_approved())
+            self.assertTrue(run_coding_memory_benchmark()["passed"])
+            self.assertTrue(is_approved())
+            self.assertEqual(list(diary_dir().glob("events-*.jsonl")), [])
 
 
 class BenchSuiteParseTests(unittest.TestCase):

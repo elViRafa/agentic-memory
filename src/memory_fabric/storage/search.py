@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
+import os
 import re
 import shutil
+import sqlite3
+import struct
 import subprocess
 import time
 import unicodedata
@@ -32,6 +37,7 @@ from memory_fabric.storage._shared import (
 )
 from memory_fabric.storage.context import _section_key
 from memory_fabric.storage.ranking import blended_score, bm25_scores, tokenize
+from memory_fabric.storage.related import RelatedRepo
 
 # Fallback candidate cap when the SQLite index is missing. Index-backed search
 # ranks the full local corpus and does not truncate before BM25.
@@ -68,7 +74,15 @@ def _path_is_searchable(path: Path, roots: list[Path]) -> bool:
     return _is_searchable_memory_path(root, path)
 
 
-def keyword_search(cwd: str, query: str, max_results: int = 10) -> list[SearchResult]:
+def keyword_search(
+    cwd: str,
+    query: str,
+    max_results: int = 10,
+    *,
+    semantic: bool = True,
+    include_related: bool = False,
+    _index: sqlite3.Connection | None = None,
+) -> list[SearchResult]:
     """Search memory files by keyword. Returns score-ordered results.
 
     A sentence is matched on its content words (stopwords removed), not as one
@@ -100,11 +114,19 @@ def keyword_search(cwd: str, query: str, max_results: int = 10) -> list[SearchRe
         )
         return []
 
-    indexed = _keyword_search_index(cwd, query, content, max_results)
+    from memory_fabric.storage.related import distinct_repos, load_related_repos
+
+    warnings: list[str] = []
+    repos = list(distinct_repos(load_related_repos(cwd, warnings))) if include_related else []
+    for warning in warnings:
+        logging.getLogger(__name__).warning(warning)
+    indexed = _keyword_search_index(
+        cwd, query, content, max_results, semantic=semantic, repos=repos, index=_index
+    )
     if indexed is not None:
         ranked, phrase_hit, candidate_n = indexed
         for result in ranked:
-            result["backend"] = "index"
+            result.setdefault("backend", "index")
         _record_search(
             cwd,
             ranked,
@@ -119,7 +141,7 @@ def keyword_search(cwd: str, query: str, max_results: int = 10) -> list[SearchRe
         return ranked
 
     roots = [path for path in [local_memory_dir(cwd), global_memory_dir()] if path.exists()]
-    if not roots:
+    if not roots and not repos:
         _record_search(
             cwd,
             [],
@@ -145,9 +167,12 @@ def keyword_search(cwd: str, query: str, max_results: int = 10) -> list[SearchRe
     if not raw:
         raw, scan_capped = _keyword_search_python(content, roots, candidate_cap)
 
-    ranked, phrase_hit = _rank_search_results(query, content, raw, max_results)
+    hits, phrase_hit = _rank_notes(query, content, _load_candidates(raw))
+    related_phrase = _include_related_hits(repos, query, content, hits)
+    phrase_hit = phrase_hit or related_phrase
+    ranked = _search_results(hits, content, max_results)
     for result in ranked:
-        result["backend"] = backend
+        result.setdefault("backend", backend)
     _record_search(
         cwd,
         ranked,
@@ -231,6 +256,9 @@ class _SearchNote:
     role: str
     body: str | None = None
     first_line: int = 0
+    relpath: str = ""
+    content_hash: str = ""
+    source: str = ""
 
     @property
     def state(self) -> EvidenceState:
@@ -270,46 +298,73 @@ def _keyword_search_index(
     query: str,
     content: list[str],
     max_results: int,
+    *,
+    semantic: bool,
+    repos: list[RelatedRepo],
+    index: sqlite3.Connection | None = None,
 ) -> tuple[list[SearchResult], bool, int] | None:
-    from memory_fabric.storage.index import close_quietly, load_rows, sync_index
+    from memory_fabric.storage.index import close_quietly, load_search_rows, sync_index
 
     memory_dir = local_memory_dir(cwd)
     if not memory_dir.exists():
         return None
-    conn = sync_index(cwd)
+    conn = index if index is not None else sync_index(cwd)
     if conn is None:
         return None
     try:
-        rows = load_rows(conn, memory_dir)
+        rows = load_search_rows(conn)
+        notes = [
+            _SearchNote(
+                memory_dir / relpath,
+                key,
+                rank_text,
+                priority or "medium",
+                updated or "",
+                status or "",
+                (successor or "").strip(),
+                role or "",
+                relpath=relpath,
+                content_hash=digest or "",
+            )
+            for relpath, key, rank_text, priority, updated, status, successor, role, digest in rows
+            if rank_text and rank_text.strip()
+        ]
+        if not notes:
+            return None
+
+        hits, phrase_hit = _rank_notes(query, content, notes)
+        if semantic:
+            _blend_semantic_hits(conn, query, content, notes, hits)
     finally:
-        close_quietly(conn)
-
-    notes = [
-        _SearchNote(
-            row.path,
-            row.section_key,
-            row.rank_text,
-            row.priority,
-            row.last_updated,
-            row.review_status or "",
-            (row.superseded_by or "").strip(),
-            row.role,
-        )
-        for row in rows
-        if _is_searchable_memory_path(memory_dir, row.path) and row.rank_text.strip()
-    ]
-    if not notes:
-        return None
-
-    hits, phrase_hit = _rank_notes(query, content, notes)
-    _blend_semantic_hits(query, content, notes, hits)
+        if index is None:
+            close_quietly(conn)
     global_root = global_memory_dir()
     if global_root.exists():
         raw, _ = _keyword_search_python(content, [global_root], _CANDIDATE_CAP)
         global_hits, global_phrase = _rank_notes(query, content, _load_candidates(raw))
         hits.update(global_hits)
         phrase_hit = phrase_hit or global_phrase
-    return _search_results(hits, content, max_results), phrase_hit, len(notes)
+    related_phrase = _include_related_hits(repos, query, content, hits)
+    return _search_results(hits, content, max_results), phrase_hit or related_phrase, len(notes)
+
+
+def _include_related_hits(
+    repos: list[RelatedRepo],
+    query: str,
+    terms: list[str],
+    hits: dict[Path, _SearchHit],
+) -> bool:
+    phrase_hit = False
+    for repo in repos:
+        notes = [
+            replace(note, source=repo.label)
+            for path in repo.notes()
+            if (note := _load_search_note(path)) is not None
+        ]
+        related_hits, matched_phrase = _rank_notes(query, terms, notes)
+        hits.update(related_hits)
+        phrase_hit |= matched_phrase
+    return phrase_hit
 
 
 @lru_cache(maxsize=1024)
@@ -383,15 +438,19 @@ def _follow_successor(note: _SearchNote, by_path: dict[Path, _SearchNote]) -> _S
 
 
 def _blend_semantic_hits(
-    query: str, terms: list[str], notes: list[_SearchNote], hits: dict[Path, _SearchHit]
+    conn: sqlite3.Connection,
+    query: str,
+    terms: list[str],
+    notes: list[_SearchNote],
+    hits: dict[Path, _SearchHit],
 ) -> None:
-    """Rerank current evidence and admit current paraphrases for ordinary questions."""
-    import os
-
+    """Refresh changed document vectors and score current evidence against the query."""
+    from memory_fabric.storage.index import load_embeddings, save_embeddings
     from memory_fabric.storage.semantic import (
         blend_scores,
         cosine_similarity,
         embed_texts,
+        embedding_model_key,
         semantic_available,
     )
 
@@ -402,13 +461,41 @@ def _blend_semantic_hits(
     current = [note for note in notes if note.state == "current"]
     if not current:
         return
-    texts = [query, *(note.rank_text for note in current)]
-    vectors = embed_texts(texts)
-    if not vectors or len(vectors) != len(texts):
+    model = embedding_model_key()
+    try:
+        query_vectors = embed_texts([query])
+        if not query_vectors:
+            return
+        query_vector = query_vectors[0]
+        query_norm = math.hypot(*query_vector)
+        hashes = {note.relpath: note.content_hash for note in current}
+        cached = load_embeddings(conn, model, hashes, len(query_vector))
+        missing = [note for note in current if note.relpath not in cached]
+        if missing:
+            fresh = embed_texts([note.rank_text for note in missing])
+            if fresh and len(fresh[0]) == len(query_vector):
+                save_embeddings(
+                    conn,
+                    model,
+                    [
+                        (note.relpath, note.content_hash, vector)
+                        for note, vector in zip(missing, fresh, strict=True)
+                    ],
+                )
+                cached.update(
+                    (note.relpath, (vector, math.hypot(*vector)))
+                    for note, vector in zip(missing, fresh, strict=True)
+                )
+    except (sqlite3.Error, OverflowError, struct.error):
         return
+
     threshold = 0.55 if hits else 0.35
-    for note, vector in zip(current, vectors[1:], strict=True):
-        cosine = cosine_similarity(vectors[0], vector)
+    for note in current:
+        embedding = cached.get(note.relpath)
+        if embedding is None:
+            continue
+        vector, norm = embedding
+        cosine = cosine_similarity(query_vector, vector, a_norm=query_norm, b_norm=norm)
         if hit := hits.get(note.path):
             hits[note.path] = replace(
                 hit, score=blend_scores(hit.score, cosine, lexical_weight=0.85)
@@ -440,15 +527,17 @@ def _search_results(
                 snippet = f"Historical lead (stale). Verify before applying. {snippet}"
             elif hit.predecessor:
                 snippet = f"Successor to `{hit.predecessor}`. {snippet}"
-        results.append(
-            {
-                "section": _search_section_label(note.path),
-                "path": str(note.path),
-                "line": line,
-                "snippet": snippet,
-                "score": round(hit.score, 6),
-            }
-        )
+        result: SearchResult = {
+            "section": _search_section_label(note.path),
+            "path": str(note.path),
+            "line": line,
+            "snippet": snippet,
+            "score": round(hit.score, 6),
+        }
+        if note.source:
+            result["section"] = f"{note.source} {result['section']}"
+            result["backend"] = "python"
+        results.append(result)
         if len(results) >= max_results:
             break
     return results
@@ -488,6 +577,8 @@ def _keyword_search_rg(
         "!**/consolidated_memory.md",
         "--glob",
         "!**/memory-store/index.md",
+        "--glob",
+        "!**/memory-store/reviews/**",
     ]
     for pattern in patterns:
         command.extend(["-e", pattern])

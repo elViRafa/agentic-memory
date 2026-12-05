@@ -7,11 +7,13 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from memory_fabric.cli import main
 from memory_fabric.diary import (
+    analyze_diary,
     approve,
     is_approved,
     is_muted,
@@ -204,6 +206,59 @@ class DiaryCliTests(_DiaryHome):
         code = main(["--cwd", str(self.project), "--json", "diary", "revoke"])
         self.assertEqual(code, 0)
         self.assertFalse(is_approved())
+
+
+class DiaryPruneTests(_DiaryHome):
+    selected = "abc1234567890abc"
+    unselected = "def1234567890def"
+    active = "fed1234567890fed"
+
+    def _event(self, project: str) -> bytes:
+        return (json.dumps({"project_id": project, "event": "tool.call"}) + "\r\n").encode()
+
+    def test_preview_and_apply_preserve_unselected_and_malformed_rows(self) -> None:
+        approve(confirmed=True)
+        selected_event = self._event(self.selected)
+        other_event = self._event(self.unselected)
+        active_events = self._event(self.active) * 3
+        malformed = b"malformed row\r\n"
+        day = diary_dir() / "events-2026-12-04.jsonl"
+        rotated = diary_dir() / "events-2026-12-04.1.jsonl"
+        day.write_bytes(selected_event + other_event + malformed)
+        rotated.write_bytes(active_events + selected_event)
+        consent_before = consent_path().read_bytes()
+        argv = ["--json", "diary", "prune-ephemeral"]
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(argv), 0)
+            self.assertEqual(
+                json.loads(output.getvalue())["candidates"], {self.selected: 2, self.unselected: 1}
+            )
+        self.assertEqual(day.read_bytes(), selected_event + other_event + malformed)
+        self.assertEqual(rotated.read_bytes(), active_events + selected_event)
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main([*argv, "--apply", "--project", self.selected]), 0)
+            self.assertEqual(json.loads(output.getvalue())["removed_events"], 2)
+        self.assertEqual(day.read_bytes(), other_event + malformed)
+        self.assertEqual(rotated.read_bytes(), active_events)
+        self.assertEqual(consent_path().read_bytes(), consent_before)
+        self.assertEqual(analyze_diary(diary=diary_dir())["event_n"], 4)
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main([*argv, "--apply", "--project", self.selected]), 0)
+            self.assertEqual(json.loads(output.getvalue())["removed_events"], 0)
+
+    def test_apply_requires_selected_ids_and_rechecks_current_counts(self) -> None:
+        approve(confirmed=True)
+        original = self._event(self.selected) + self._event(self.active) * 3
+        path = diary_dir() / "events-2026-12-04.jsonl"
+        path.write_bytes(original)
+        argv = ["--json", "diary", "prune-ephemeral", "--apply"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(argv), 1)
+            self.assertEqual(main([*argv, "--project", self.selected, "--project", self.active]), 1)
+        self.assertEqual(path.read_bytes(), original)
 
 
 class RoleClassifierTests(unittest.TestCase):

@@ -37,7 +37,7 @@ Memory is stored as human-readable Markdown with YAML frontmatter. No vector dat
 
 ## Status
 
-**v1.5.0 — evidence-based recall for coding agents.
+**v1.7.0 — evidence-based recall for coding agents.
 [Live on PyPI](https://pypi.org/project/memory-fabric/).**
 Core CLI and MCP tools work end-to-end. See [`ROADMAP.md`](ROADMAP.md) for what
 shipped, what's in progress, and what's next.
@@ -74,8 +74,9 @@ journal, and it is not telemetry: nothing is transmitted. `MEMORY_FABRIC_DIARY=0
 is a kill switch. `ai-memory diary pack` builds a shareable folder under the
 app data `field-packs/` directory (Windows: `%APPDATA%/memory-fabric/field-packs/`);
 you copy that folder yourself. `ai-memory diary analyze` scores product signals
-from a pack or the local diary. This is a deliberate guarantee, not a default
-we might change.
+from a pack or the local diary. `ai-memory diary prune-ephemeral` reports project
+IDs with one or two events. Review those counts, then use `--apply --project <id>`
+for each project whose events you want to remove.
 
 ---
 
@@ -329,6 +330,10 @@ Beyond the package's own protocol instructions, you can define **project directi
 
 `ai-memory sync-agents` composes every `sync: true` steering section into one project-directives document and distributes it as `.agents/rules/project-directives.md`, `.cursor/rules/project-directives.mdc`, `.windsurf/rules/project-directives.md`, and a managed marker block in `AGENTS.md`/`CLAUDE.md`/`.github/copilot-instructions.md` — so AGENTS.md-only readers (Codex, OpenCode, Gemini) receive them too. Deleting the last synced directive tears all of that down again.
 
+Initialization compiles these files immediately. Sync inserts a managed block into an existing AGENTS.md and preserves text outside its markers. Use `ai-memory sync-agents --clean-legacy` to remove exact copies of older generated templates.
+
+`ai-memory upgrade-workspace --dry-run` previews repairs to managed hooks, merge-driver registration, agent rules, and stale views. Omit `--dry-run` to apply the repairs. `--scan-dir <parent>` checks initialized immediate child workspaces.
+
 For CI, `ai-memory sync-agents --check` is a drift gate: it writes nothing and exits 1 when any generated file is out of date. `ai-memory doctor` additionally warns when the always-loaded context surface exceeds its token budget (default 3000, `MEMORY_FABRIC_DIRECTIVE_BUDGET`), when a hand-edited steering file contains something that looks like a secret, and when a stale pre-1.1 fabric block sits outside the managed markers.
 
 For full details on the architecture, see [`AGENTIC_ARCHITECTURE.md`](AGENTIC_ARCHITECTURE.md).
@@ -412,10 +417,10 @@ evidence: [src/auth.py:42, "commit:abc1234"]
 Your memory content here.
 ```
 
-The optional `evidence` field lets a memory cite what it depends on — a file, a
-`file:line`, or a `commit:<hash>`. Run `ai-memory verify` to check those citations still
-resolve; a memory citing a file that was renamed or deleted gets flagged instead of
-quietly rotting.
+The optional `evidence` field lets a memory cite a file, `file:line`, `commit:<hash>`,
+or another memory using `store:<path>`. Run `ai-memory verify` (or `verify --check`)
+for a read-only report. Missing targets fail the check. A line past the end of an
+existing file is advisory, and the memory remains eligible for recall.
 
 ---
 
@@ -544,8 +549,8 @@ git commit
 It exits non-zero and leaves the file untouched — conflict markers and all — for anything
 that needs a human, so it's safe to run on a whole conflicted merge.
 
-**Self-verifying citations.** See the `evidence` field above — `ai-memory verify` is the
-command that checks citations still resolve and flags the ones that don't.
+**Self-verifying citations.** Use `ai-memory verify --apply` to stamp or clear
+`broken-evidence` and `stale-line` review markers based on the current citations.
 
 ---
 
@@ -570,9 +575,10 @@ ai-memory [--cwd <path>] [--json] [--debug-llm] <command>
 
 Commands:
   init            Create .ai-memory/ scaffolding (--install-hooks, --merge-driver)
+  bootstrap       Preview steering drafts from repository files (--apply to fill starters)
   status          Show memory status and capture stats
   doctor          Validate memory files and environment
-  verify          Check evidence citations still resolve (--no-mark for a read-only report)
+  verify          Check evidence citations (--check by default, --apply to update markers)
   failure         Record an error -> fix pair (--error, --fix, --tags)
   merge-driver    Git merge driver backend (invoked by git itself, not for direct use)
   resolve-conflicts  Resolve conflicted .ai-memory files of an in-progress merge (--all)
@@ -584,14 +590,24 @@ Commands:
   bench           Coding-memory benchmark: memory-on vs memory-off retrieval
   dream           Run memory maintenance (--mode light|deep)
   migrate         Split legacy hand-written sections into store entries (--dry-run, --section, --no-llm)
-  query           Search memory
+  query           Search memory (--include-related to search linked repositories)
+  retrieve        Pack task-specific context (--include-related to recall linked notes)
+  digest          Summarize recent memory (--since 7d, --out PATH)
+  view            Generate the offline HTML memory viewer
   store           CRUD operations on semantic memory store
   sync-agents     Regenerate agent instruction files from canonical templates
+  global init     Create the user-wide Tier 0 directives file
   sync-global     Preview local-to-global promotions
   rollback        Restore from a snapshot (--to <name>, or --list to discover valid names)
   clean           Prune old snapshots/candidates (--keep-snapshots, --keep-candidates, --dry-run)
   diary           Local field diary (approve|revoke|mute|unmute|status|checkpoint|pack|analyze|wipe) — off by default, never sent
 ```
+
+For linked repositories, set `related_repos = ["../Controle-gastos"]` in
+`.ai-memory/config.toml`. An explicit alias such as
+`related_repos = { finance = "../Controle-gastos" }` lets you cite
+`repo:finance/docs/webhook.md:12` in evidence. Opt in with
+`ai-memory query "mobile notification relay" --include-related`.
 
 Eval examples:
 

@@ -9,9 +9,12 @@ their own store.
 from __future__ import annotations
 
 import json
-import re
+import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from memory_fabric.contracts import (
@@ -22,6 +25,7 @@ from memory_fabric.contracts import (
     ContextBundle,
     SearchResult,
 )
+from memory_fabric.diary.consent import KILL_SWITCH_ENV
 from memory_fabric.diary.roles import classify_role
 from memory_fabric.eval._recall_fixture import (
     RECALL_STEERING,
@@ -34,13 +38,13 @@ from memory_fabric.storage import (
     keyword_search,
     write_memory_store,
 )
+from memory_fabric.storage._shared import FRAGMENT_MARKER
 from memory_fabric.templates import now_iso
 from memory_fabric.version import __version__
 
 _DEFAULT_K = 5
 _SEARCH_RECALL_CUTOFF = 5
 _FIXTURE_NAME = "coding-memory-field"
-_SECTION_MARKER = re.compile(r"^<!-- memory-fabric:([^\s]+) -->[ \t]*\r?$", re.MULTILINE)
 
 # Field-scale recall targets (coding-memory fixture): domain column choice,
 # test_*.py naming, framework choice, plus a reversed product decision.
@@ -134,6 +138,24 @@ _BUILTIN_TASKS: list[dict[str, Any]] = [
 ]
 
 
+_DIARY_ENV_LOCK = RLock()
+
+
+@contextmanager
+def _disable_benchmark_diary() -> Iterator[None]:
+    with _DIARY_ENV_LOCK:
+        previous = os.environ.get(KILL_SWITCH_ENV)
+        os.environ[KILL_SWITCH_ENV] = "0"
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop(KILL_SWITCH_ENV, None)
+            else:
+                os.environ[KILL_SWITCH_ENV] = previous
+
+
+@_disable_benchmark_diary()
 def run_coding_memory_benchmark(
     cwd: str | None = None,
     *,
@@ -409,7 +431,7 @@ def _score_search(
 def _score_context(
     pack: ContextBundle, expected: list[str], tokens: list[str], unanswerable: bool
 ) -> BenchContextScore:
-    parts = _SECTION_MARKER.split(pack["text"])
+    parts = FRAGMENT_MARKER.split(pack["text"])
     fragments = [
         (key, text)
         for key, text in zip(parts[1::2], parts[2::2], strict=True)

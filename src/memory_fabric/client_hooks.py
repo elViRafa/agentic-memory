@@ -31,16 +31,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from memory_fabric._cursor_hooks import CURSOR_HOOK_ACTIONS as CURSOR_HOOK_ACTIONS
+from memory_fabric._cursor_hooks import _cursor_hook_is_managed as _cursor_hook_is_managed
+from memory_fabric._cursor_hooks import _install_cursor_hooks
+from memory_fabric._cursor_hooks import repair_cursor_hooks as repair_cursor_hooks
+from memory_fabric._hook_config import (
+    _MANAGED_MARKER,
+    _finalize_hook_write,
+    _is_managed_command,
+    _read_config_or_backup,
+)
 from memory_fabric.clients import resolve_cli_binary
 from memory_fabric.contracts import HookInstallResult
-from memory_fabric.installer import _backup_file, _unified_diff
-from memory_fabric.locking import locked_file
-
-# Trailing shell comment marking a hook command as ours: safe to append after
-# any command (including one ending in `|| true`) and lets install/uninstall
-# find and update/remove exactly our own entries without touching hooks a
-# user added by hand for the same event/matcher. Shared across every adapter.
-_MANAGED_MARKER = "# memory-fabric-managed"
 
 
 @dataclass(frozen=True)
@@ -78,75 +80,6 @@ def install_hooks(
         }
     cwd_path = Path(cwd).expanduser().resolve()
     return adapter.installer(cwd_path, dry_run=dry_run, uninstall=uninstall)
-
-
-def _is_managed_command(command: Any) -> bool:
-    return isinstance(command, str) and command.rstrip().endswith(_MANAGED_MARKER)
-
-
-# --- shared JSON safe-write scaffolding, used by every adapter below ---------------
-# Same read/parse/backup-on-malformed-JSON/dry-run-diff/write-if-changed shape as
-# installer.py's `_install_json`, reused here rather than re-implemented per client.
-
-
-def _read_config_or_backup(
-    path: Path, client: str, *, dry_run: bool
-) -> tuple[dict[str, Any] | None, str, HookInstallResult | None]:
-    """Read+parse a JSON hook config, or back it up and report a failure result.
-
-    Returns ``(config, old_text, None)`` on success, or ``(None, "", failure)``
-    if the existing file is malformed — the caller returns ``failure`` as-is
-    (after adding any of its own warnings) without writing anything.
-    """
-    old_text = path.read_text(encoding="utf-8") if path.exists() else ""
-    try:
-        config = json.loads(old_text) if old_text.strip() else {}
-    except json.JSONDecodeError as exc:
-        backup_path = "" if dry_run else _backup_file(path)
-        return (
-            None,
-            "",
-            {
-                "client": client,
-                "ok": False,
-                "changed": False,
-                "supported": True,
-                "path": str(path),
-                "diff": "",
-                "backup_path": backup_path,
-                "warnings": [
-                    f"{path} contains invalid JSON ({exc}); backed up original and aborted."
-                ],
-            },
-        )
-    return config, old_text, None
-
-
-def _finalize_hook_write(
-    client: str,
-    path: Path,
-    old_text: str,
-    new_text: str,
-    changed: bool,
-    *,
-    dry_run: bool,
-    warnings: list[str],
-) -> HookInstallResult:
-    diff = _unified_diff(old_text, new_text, str(path)) if dry_run else ""
-    if not dry_run and changed:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with locked_file(path):
-            path.write_text(new_text, encoding="utf-8")
-    return {
-        "client": client,
-        "ok": True,
-        "changed": changed,
-        "supported": True,
-        "path": str(path),
-        "diff": diff,
-        "backup_path": "",
-        "warnings": warnings,
-    }
 
 
 # --- shared matcher-block merge/remove, used by claude-code AND codex --------------
@@ -583,129 +516,5 @@ def _install_codex_hooks(
 
 
 HOOK_ADAPTERS["codex"] = HookAdapter(name="codex", installer=_install_codex_hooks)
-
-
-# --- cursor: sessionStart / stop / preCompact / preToolUse / beforeReadFile --
-# Verified 2026-08-15 against https://cursor.com/docs/hooks (schema version 1).
-# Project file: <root>/.cursor/hooks.json. Events are camelCase. Command hooks
-# receive JSON on stdin and return JSON on stdout. Exit 2 blocks; other non-zero
-# exits fail open. `stop` accepts `loop_limit` so a stubborn agent cannot be
-# trapped in a journal retry loop. `preToolUse` + `beforeReadFile` deny raw
-# file-tool access to `.ai-memory/` (except steering) and redirect to MCP.
-
-_CURSOR_MANAGED_EVENTS = (
-    "sessionStart",
-    "stop",
-    "preCompact",
-    "preToolUse",
-    "beforeReadFile",
-)
-
-
-def _build_cursor_managed_hooks(cli_bin: str, cwd_abs: str) -> dict[str, list[dict[str, Any]]]:
-    quoted_bin = f'"{cli_bin}"'
-    session_start_cmd = (
-        f'{quoted_bin} --cwd "{cwd_abs}" session-start --hook-format cursor {_MANAGED_MARKER}'
-    )
-    stop_cmd = (
-        f'{quoted_bin} --cwd "{cwd_abs}" dream --mode light --apply --if-index-stale || true; '
-        f'{quoted_bin} --cwd "{cwd_abs}" guard-journal {_MANAGED_MARKER}'
-    )
-    precompact_cmd = (
-        f'{quoted_bin} --cwd "{cwd_abs}" dream --mode light --apply || true {_MANAGED_MARKER}'
-    )
-    guard_cmd = f'{quoted_bin} --cwd "{cwd_abs}" hook-guard {_MANAGED_MARKER}'
-    return {
-        "sessionStart": [{"command": session_start_cmd}],
-        "stop": [{"command": stop_cmd, "loop_limit": 5}],
-        "preCompact": [{"command": precompact_cmd}],
-        "preToolUse": [{"command": guard_cmd, "matcher": "Write|StrReplace|Delete|Edit"}],
-        "beforeReadFile": [{"command": guard_cmd}],
-    }
-
-
-def _merge_cursor_hooks(
-    config: dict[str, Any], managed: dict[str, list[dict[str, Any]]]
-) -> tuple[dict[str, Any], list[str]]:
-    warnings: list[str] = []
-    new_config = dict(config)
-    new_config["version"] = 1
-    hooks_root = dict(new_config.get("hooks") or {})
-    for event, entries in managed.items():
-        raw_existing = hooks_root.get(event, [])
-        if not isinstance(raw_existing, list):
-            warnings.append(f"{event} in existing .cursor/hooks.json was not a list; replacing.")
-            raw_existing = []
-        kept = [
-            h
-            for h in raw_existing
-            if not (isinstance(h, dict) and _is_managed_command(h.get("command")))
-        ]
-        kept.extend(entries)
-        hooks_root[event] = kept
-    new_config["hooks"] = hooks_root
-    return new_config, warnings
-
-
-def _remove_cursor_hooks(config: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    if "hooks" not in config or not isinstance(config["hooks"], dict):
-        return config, False
-    new_config = dict(config)
-    hooks_root = dict(new_config["hooks"])
-    removed_any = False
-    for event in _CURSOR_MANAGED_EVENTS:
-        raw = hooks_root.get(event)
-        if not isinstance(raw, list):
-            continue
-        kept = []
-        for h in raw:
-            if isinstance(h, dict) and _is_managed_command(h.get("command")):
-                removed_any = True
-                continue
-            kept.append(h)
-        if kept:
-            hooks_root[event] = kept
-        else:
-            hooks_root.pop(event, None)
-    if hooks_root:
-        new_config["hooks"] = hooks_root
-    else:
-        new_config.pop("hooks", None)
-    return new_config, removed_any
-
-
-def _install_cursor_hooks(
-    cwd: Path, *, dry_run: bool = False, uninstall: bool = False
-) -> HookInstallResult:
-    path = cwd / ".cursor" / "hooks.json"
-    cli_bin, bin_warning = resolve_cli_binary()
-    warnings: list[str] = [bin_warning] if bin_warning else []
-
-    config, old_text, failure = _read_config_or_backup(path, "cursor", dry_run=dry_run)
-    if failure is not None:
-        failure["warnings"] = [*failure["warnings"], *warnings]
-        return failure
-    assert config is not None
-
-    if uninstall:
-        new_config, removed = _remove_cursor_hooks(config)
-        if removed:
-            new_text = json.dumps(new_config, indent=2, ensure_ascii=False) + "\n"
-            changed = True
-        else:
-            warnings.append(f"No memory-fabric hooks found in {path}; nothing to remove.")
-            new_text = old_text
-            changed = False
-    else:
-        managed = _build_cursor_managed_hooks(cli_bin, str(cwd))
-        new_config, merge_warnings = _merge_cursor_hooks(config, managed)
-        warnings.extend(merge_warnings)
-        new_text = json.dumps(new_config, indent=2, ensure_ascii=False) + "\n"
-        changed = new_text != old_text
-
-    return _finalize_hook_write(
-        "cursor", path, old_text, new_text, changed, dry_run=dry_run, warnings=warnings
-    )
-
 
 HOOK_ADAPTERS["cursor"] = HookAdapter(name="cursor", installer=_install_cursor_hooks)

@@ -9,7 +9,9 @@ import functools
 import hashlib
 import platform
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,23 @@ from memory_fabric.paths import local_memory_dir
 from memory_fabric.security import redact_secrets
 from memory_fabric.version import __version__
 
-_CLIENTS = frozenset({"cursor", "claude-code", "codex", "gemini-cli", "vscode", "cli", "unknown"})
+_CLIENTS = frozenset(
+    {
+        "cursor",
+        "claude-code",
+        "codex",
+        "gemini-cli",
+        "vscode",
+        "cli",
+        "unknown",
+        "antigravity",
+        "windsurf",
+        "cline",
+        "claude-desktop",
+    }
+)
+_CLIENT_ALIASES = {"codex-mcp-client": "codex", "visual-studio-code": "vscode"}
+_REQUEST_CLIENT: ContextVar[str | None] = ContextVar("memory_fabric_request_client", default=None)
 _LAST_CONTEXT_MARKER = "last_context_at"
 _DIARY_CLIENT_MARKER = "diary_client"
 
@@ -53,7 +71,7 @@ def envelope(*, cwd: str | None, surface: str, client: str | None = None) -> dic
         "fabric_version": __version__,
         "install_kind": install_kind(),
         "surface": surface,
-        "client": _normalize_client(client) or _read_client(cwd),
+        "client": _normalize_client(client) or _REQUEST_CLIENT.get() or _read_client(cwd),
         "project_id": project_id(cwd),
         "os": platform.system(),
         "python": platform.python_version(),
@@ -63,8 +81,28 @@ def envelope(*, cwd: str | None, surface: str, client: str | None = None) -> dic
 def _normalize_client(client: str | None) -> str | None:
     if not client:
         return None
-    value = client.strip().lower()
+    value = client.strip().casefold().replace("_", "-").replace(" ", "-")
+    value = _CLIENT_ALIASES.get(value, value)
     return value if value in _CLIENTS else "unknown"
+
+
+@contextmanager
+def mcp_request_client(context: Any) -> Iterator[None]:
+    """Scope canonical client attribution to a tool or resource request."""
+    client = None
+    if context is not None:
+        try:
+            params = context.session.client_params
+            info = getattr(params, "client_info", None) or getattr(params, "clientInfo", None)
+            name = info.name if info is not None else None
+            client = _normalize_client(name) if isinstance(name, str) else None
+        except (AttributeError, LookupError, RuntimeError, ValueError):
+            pass  # Standalone handlers and older contexts can lack client identity.
+    token = _REQUEST_CLIENT.set(client)
+    try:
+        yield
+    finally:
+        _REQUEST_CLIENT.reset(token)
 
 
 def _private(cwd: str) -> Path:
@@ -310,13 +348,15 @@ def wrap_mcp_tool(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any
 
             @functools.wraps(fn)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                return await _call_recorded(name, fn, args, kwargs, is_async=True)
+                with mcp_request_client(kwargs.get("context")):
+                    return await _call_recorded(name, fn, args, kwargs, is_async=True)
 
             return async_wrapper
 
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            return _call_recorded(name, fn, args, kwargs, is_async=False)
+            with mcp_request_client(kwargs.get("context")):
+                return _call_recorded(name, fn, args, kwargs, is_async=False)
 
         return wrapper
 

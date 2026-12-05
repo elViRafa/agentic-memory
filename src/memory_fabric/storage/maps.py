@@ -60,7 +60,7 @@ def _category_entries(
 ) -> list[dict[str, Any]]:
     """Collect the map inputs (path, title, summary, priority) for one category."""
     category_root = store_root / category
-    if not category_root.exists():
+    if category == "reviews" or not category_root.exists():
         return []
     entries: list[dict[str, Any]] = []
     for path in _iter_markdown_files(category_root):
@@ -272,7 +272,7 @@ def regenerate_category_map(memory_root: Path, category: str) -> str | None:
     content is ``regenerate_maps`` / Dreaming's job. Auto-regen on write
     only updates maps that are already generated or still the init starter.
     """
-    if category in STEERING_SECTIONS:
+    if category in STEERING_SECTIONS or category == "reviews":
         return None
     store_root = memory_root / "memory-store"
     map_path = memory_root / f"{category}.md"
@@ -324,7 +324,7 @@ def regenerate_maps(memory_root: Path) -> MapsRegenResult:
             categories.add(path.stem)
 
     for category in sorted(categories):
-        if category in STEERING_SECTIONS:
+        if category in STEERING_SECTIONS or category == "reviews":
             # Steering sections are hand-curated, always-loaded directives; a
             # generated map would overwrite them. The category stays reachable
             # through memory-store/index.md and context assembly.

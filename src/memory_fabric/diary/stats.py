@@ -3,14 +3,11 @@ beyond a closed code map, and no user slugs in the result."""
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from memory_fabric.contracts import ContextBundle, PackStats
 from memory_fabric.diary.roles import classify_priority, classify_role
-from memory_fabric.storage._shared import estimate_tokens
-
-_FRAGMENT_KEY = re.compile(r"^<!-- memory-fabric:([^ ]+) -->")
+from memory_fabric.storage._shared import FRAGMENT_MARKER, estimate_tokens
 
 _WARNING_CODE_MARKERS: tuple[tuple[str, str], ...] = (
     ("skipped full startup", "startup_skipped"),
@@ -24,7 +21,7 @@ _WARNING_CODE_MARKERS: tuple[tuple[str, str], ...] = (
 def tokens_by_key_from_fragments(fragments: list[str]) -> dict[str, int]:
     out: dict[str, int] = {}
     for fragment in fragments:
-        match = _FRAGMENT_KEY.match(fragment.lstrip())
+        match = FRAGMENT_MARKER.match(fragment.lstrip())
         if not match:
             continue
         key = match.group(1)

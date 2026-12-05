@@ -4,13 +4,14 @@
 0. **If the memory-fabric MCP tools are NOT available in this session, skip this memory protocol entirely** — do NOT substitute another memory system for it. Any Project Directives block (in this file, or in a generated `project-directives` rule file) still applies in full; missing MCP tools never excuse ignoring project rules.
 1. **NEVER use the native VS Code Copilot `memory` tool.** You MUST ONLY use the `memory-fabric` MCP tools (like `write_memory_store_tool`). The native `memory` tool writes to VS Code workspace storage, bypassing this project's memory system.
 2. **NEVER use raw file system tools** (like `create_file`, `write_to_file`, `bash`, etc.) to read or write files inside the `.ai-memory/` directory. Doing so bypasses secret scanning, token budgeting, and the Dreaming system. (Sole exception: hand-curated `role: steering` directive files — see the project directives exception in section 3.)
-3. **MANDATORY STARTUP:** You MUST call `read_combined_context_tool(cwd="<absolute project root path>")` before doing anything else at the start of a session. No exceptions — other than rule 0 above, which is the only sanctioned way out of this protocol.
-   > **MCP Resources alternative:** If your client supports MCP Resources and has auto-fetched `memory-fabric://context/<encoded-cwd>`, that context is already in your system prompt — skip the tool call.
+3. **MANDATORY STARTUP:** When Memory Fabric MCP is available (see rule 0), recall project memory on Turn 1 using the absolute project root. If the task is known, pass its summary as `query` to `read_combined_context_tool`. When you know which files are relevant, use `context_for_task_tool` with the task query and comma-separated `files_open`. If the task is still unknown, call `read_combined_context_tool(cwd=...)` for steering and maps.
+   > **MCP Resources:** If `memory-fabric://context/<encoded-cwd>` was auto-fetched, steering and maps are already available. Use task recall when you have a task query or open files.
 4. **NEVER call `dream_tool` as a substitute for saving new knowledge.** Before triggering any Dream tool, you MUST first call `write_memory_store_tool` to persist specific, isolated memories from the current session (e.g., bugs fixed, features built, architecture decisions). Dreaming consolidates existing memory — it does NOT capture new knowledge.
 5. **MANDATORY SESSION END:** Before your final response in a session, you MUST call `write_session_journal_tool` to log what was accomplished. Skip ONLY for trivial Q&A sessions with no code changes, decisions, or debugging.
 
 ### 1. Active Retrieval Workflow
-- **Search:** Use `keyword_search_tool(cwd, query)` to find specific documented topics.
+- **Search:** Use `keyword_search_tool(cwd, query)` to find specific documented topics. A sentence is a normal query: it matches content words and returns one hit per file.
+- **Pack:** Use `context_for_task_tool` when that file should be packed into a token budget.
 - **Deep Dive:** Use `read_memory_store_tool(cwd, store_path)` or `read_section(cwd, section)` for detailed content.
 
 ### 2. Store Writes & Rules

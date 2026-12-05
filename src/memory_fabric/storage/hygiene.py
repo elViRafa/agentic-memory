@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.storage._shared import _iter_markdown_files
@@ -109,31 +110,80 @@ def is_live_handoff_path(store_path: str, *, role: str | None = None) -> bool:
     return last in {"next-session-handoff", "current"}
 
 
-def sibling_high_handoffs(store_root: Path, store_path: str) -> list[str]:
-    """Other ``*-handoff`` files in the same first segment that are still high."""
-    parts = [p for p in store_path.replace("\\", "/").strip("/").split("/") if p]
+def is_handoff_path(store_path: str, *, role: str | None = None) -> bool:
+    explicit = (role or "").strip().lower()
+    if explicit:
+        return explicit == "handoff"
+    stem = _path_stem(store_path).lower()
+    return not looks_complete_path(store_path) and (
+        stem.startswith("next-session") or "handoff" in stem
+    )
+
+
+def _handoff_slot(store_path: str, metadata: dict[str, Any]) -> tuple[str, str] | None:
+    lane = metadata.get("lane")
+    if isinstance(lane, str) and lane.strip():
+        return ("lane", lane.strip())
+    parts = store_path.split("/")
+    return ("folder", "/".join(parts[:-1])) if len(parts) > 2 else None
+
+
+def update_handoff_slot(
+    store_root: Path, store_path: str, *, explicit: bool, close_kind: str
+) -> tuple[list[str], list[str]]:
+    """Serialize handoff closers and return closed and still-open siblings."""
+    from memory_fabric.locking import locked_file
+    from memory_fabric.storage.close import (
+        body_claims_superseded_without_field,
+        close_store_file,
+        is_closed_metadata,
+    )
+
+    parts = store_path.split("/")
     if len(parts) < 2:
-        return []
-    prefix = parts[0]
-    folder = store_root / prefix
-    if not folder.is_dir():
-        return []
-    current = "/".join(parts)
-    found: list[str] = []
-    for path in folder.rglob("*.md"):
-        if "handoff" not in path.stem.lower():
-            continue
-        relative = path.relative_to(store_root).as_posix()
-        sp = relative[:-3] if relative.endswith(".md") else relative
-        if sp == current:
-            continue
+        return [], []
+    category = store_root / parts[0]
+    path = store_root / f"{store_path}.md"
+    closed: list[str] = []
+    open_unscoped: list[str] = []
+    with locked_file(store_root.parent / "private" / f"handoff-{parts[0]}"):
         try:
-            metadata, _body = parse_frontmatter(path.read_text(encoding="utf-8"))
+            writer, body = parse_frontmatter(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, FrontmatterError):
-            continue
-        if str(metadata.get("priority") or "").lower() == "high":
-            found.append(sp)
-    return found
+            return [], []
+        if is_closed_metadata(writer) or not is_handoff_path(
+            store_path, role=str(writer.get("role") or "")
+        ):
+            return [], []
+        if body_claims_superseded_without_field(writer, body):
+            return [], []
+        slot = _handoff_slot(store_path, writer)
+        for sibling in _iter_markdown_files(category):
+            if sibling == path or sibling.is_symlink():
+                continue
+            key = sibling.relative_to(store_root).as_posix().removesuffix(".md")
+            try:
+                metadata, _ = parse_frontmatter(sibling.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, FrontmatterError):
+                continue
+            if is_closed_metadata(metadata) or not is_handoff_path(
+                key, role=str(metadata.get("role") or "")
+            ):
+                continue
+            other_slot = _handoff_slot(key, metadata)
+            if not explicit and slot is not None and slot == other_slot:
+                if close_store_file(
+                    store_root,
+                    key,
+                    successor=store_path,
+                    close_kind=close_kind,
+                    demote=True,
+                    writer_metadata=writer,
+                ):
+                    closed.append(key)
+            elif not explicit and (slot is None or other_slot is None):
+                open_unscoped.append(key)
+    return closed, open_unscoped
 
 
 def demote_sibling_next_session_files(
@@ -170,6 +220,8 @@ def demote_sibling_next_session_files(
             metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, FrontmatterError):
             continue
+        if metadata.get("superseded_by") or metadata.get("closed_at"):
+            continue
         changed = False
         if str(metadata.get("priority") or "").lower() != "low":
             metadata["priority"] = "low"
@@ -196,7 +248,7 @@ def store_priority_counts(store_root: Path) -> tuple[int, int]:
     high = 0
     total = 0
     for path in _iter_markdown_files(store_root):
-        if path.name == "index.md":
+        if path.name == "index.md" or path.is_relative_to(store_root / "reviews"):
             continue
         total += 1
         try:

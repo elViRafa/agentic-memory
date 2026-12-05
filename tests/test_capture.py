@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from memory_fabric.frontmatter import parse_frontmatter
 from memory_fabric.storage import (
@@ -188,6 +189,7 @@ class CaptureKeepsTheTreePullableTests(unittest.TestCase):
                     f"pending capture is a tracked modification, which blocks a pull: {line}",
                 )
 
+    @patch("memory_fabric.storage.store._MAP_REGEN_DEBOUNCE_SEC", 0)
     def test_merging_a_teammates_captures_over_a_pending_local_one_succeeds(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             _init_repo(temp)

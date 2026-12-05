@@ -9,13 +9,14 @@ stronger one.
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from memory_fabric.diary.roles import classify_role
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
-from memory_fabric.storage._shared import _iter_markdown_files
+from memory_fabric.locking import locked_file
+from memory_fabric.storage._shared import _iter_markdown_files, _validate_store_path
 from memory_fabric.templates import now_iso
 
 # Higher number = more entrenched. A writer may close only a target whose
@@ -27,6 +28,7 @@ ENTRENCHMENT_RANK: dict[str, int] = {
     "schema": 90,
     "architecture": 70,
     "posture": 50,
+    "handoff": 15,
     "rule": 40,
     "debt": 30,
     "failure": 20,
@@ -64,10 +66,12 @@ def role_for_store_path(store_path: str, *, role: str | None = None) -> str:
         return "posture"
     if explicit in ENTRENCHMENT_RANK:
         return explicit
-    from memory_fabric.storage.hygiene import is_posture_path
+    from memory_fabric.storage.hygiene import is_handoff_path, is_posture_path
 
     if is_posture_path(store_path, role=role):
         return "posture"
+    if is_handoff_path(store_path, role=role):
+        return "handoff"
     return classify_role(f"store/{store_path.replace(chr(92), '/').strip('/')}")
 
 
@@ -102,7 +106,8 @@ def _parse_iso(value: str | None) -> datetime | None:
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -141,7 +146,9 @@ def parse_supersedes_paths(
         path = path.replace("\\", "/").strip("/")
         if path.endswith(".md"):
             path = path[:-3]
-        if not path or "/" not in path:
+        try:
+            _validate_store_path(path)
+        except ValueError:
             return
         if path in seen:
             return
@@ -204,23 +211,36 @@ def close_store_file(
     *,
     successor: str,
     close_kind: str = "update",
+    demote: bool = False,
+    writer_metadata: dict[str, Any] | None = None,
 ) -> bool:
-    """Write ``superseded_by`` on an existing store file. Returns True on write."""
-    path = store_root / f"{target_store_path}.md"
-    if not path.is_file():
-        # Nested path segments.
-        parts = target_store_path.replace("\\", "/").strip("/").split("/")
-        path = store_root.joinpath(*parts[:-1], f"{parts[-1]}.md") if parts else path
-    if not path.is_file():
+    """Close an existing memory once while preserving its content and edit clock."""
+    segments = _validate_store_path(target_store_path)
+    path = store_root.joinpath(*segments[:-1], f"{segments[-1]}.md")
+    if not path.is_file() or path.is_symlink():
         return False
-    try:
-        metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, FrontmatterError):
-        return False
-    if str(metadata.get("superseded_by") or "").strip() == successor:
-        return False
-    metadata = apply_close_metadata(metadata, successor=successor, close_kind=close_kind)
-    path.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
+    with locked_file(path):
+        try:
+            metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, FrontmatterError):
+            return False
+        if metadata.get("superseded_by") or metadata.get("closed_at"):
+            return False
+        if writer_metadata is not None:
+            writer_role = role_for_store_path(
+                successor, role=str(writer_metadata.get("role") or "")
+            )
+            target_role = role_for_store_path(
+                target_store_path, role=str(metadata.get("role") or "")
+            )
+            if not can_close(writer_role, target_role) or not can_close_by_valid_time(
+                writer_metadata, metadata
+            ):
+                return False
+        metadata = apply_close_metadata(metadata, successor=successor, close_kind=close_kind)
+        if demote:
+            metadata["priority"] = "low"
+        path.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
     return True
 
 

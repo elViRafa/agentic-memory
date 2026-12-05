@@ -161,7 +161,9 @@ def _recommendations_from_categories(categories: list[EvalCategory]) -> list[str
     return recommendations[:12]
 
 
-def _load_sections(memory_dir: Path) -> dict[str, dict[str, Any]]:
+def _load_sections(
+    memory_dir: Path, *, store_bodies: list[tuple[Path, str]] | None = None
+) -> dict[str, dict[str, Any]]:
     sections: dict[str, dict[str, Any]] = {}
     if not memory_dir.exists():
         return sections
@@ -172,6 +174,8 @@ def _load_sections(memory_dir: Path) -> dict[str, dict[str, Any]]:
         try:
             raw = path.read_text(encoding="utf-8")
             metadata, body = parse_frontmatter(raw)
+            if store_bodies is not None and is_store and path.name != "index.md":
+                store_bodies.append((path, body))
             section = str(metadata.get("section") or path.stem)
             sections[section] = {
                 "path": path,

@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from memory_fabric.security import _looks_like_secret, _shannon_entropy, redact_secrets
+from memory_fabric.security import (
+    SECRET_VALUE,
+    _looks_like_secret,
+    _shannon_entropy,
+    redact_secrets,
+)
 
 
 class SecurityTests(unittest.TestCase):
@@ -55,6 +60,48 @@ class SecurityTests(unittest.TestCase):
         redacted, count = redact_secrets(ordinary)
         self.assertEqual(count, 0)
         self.assertEqual(redacted, ordinary)
+
+    def test_paths_urls_and_descriptive_identifiers_survive_entropy_scan(self) -> None:
+        name = "ExportV1ForSearchSermonsPipelineRegressionFixture"
+        for value in (
+            "continued_pretrain/kaggle/runpod_cpt_v3/vast_cpt_s8_mhi_continue/"
+            "fetch/mhi_continue_launcher.log",
+            "fine_tuning/VULTR_RUNBOOK_SFT.md",
+            "app/src/main/java/org/notificationrelay/MercadoPagoPixDepositRule.kt",
+            f"docs/pipeline/{name}.json",
+            f"assets/{name}",
+            f"artifacts\\{name}",
+            f"C:\\repo\\artifacts\\{name}",
+            f"{name}.test.json",
+            f"C:\\repo\\artifacts\\{name}.kt",
+            f"https://example.com/models/vast_cpt_s8_mhi_continue_remote/{name}.json",
+            f"hf://{name}",
+            "SFT_v3_descriptive_finetuning_continuation_config",
+        ):
+            with self.subTest(value=value):
+                text = f"Reference: {value}"
+                self.assertEqual(redact_secrets(text), (text, 0))
+
+    def test_standalone_base64_and_jwt_remain_redacted_in_full(self) -> None:
+        for value in (
+            "D3qS5m7iL9aNb1VXe6Yp/u0k+T2Rc4Gw8zHfMs0Qv9E=",
+            "u0k/T2Rc4Gw8zHfMs0Qv9ED3qS5m7iL9aNb1VXe6Yp",
+            "abcde/Q2sW4xY6nT8uP0rV3mH9kL7fA1dC5jB2gE4zXW",
+            "D3qS5m7iL9aNb1VXe6Ypu0kT2Rc4Gw8zHfM-sk9_7gw0",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(redact_secrets(f"({value})"), (f"({SECRET_VALUE})", 1))
+
+    def test_explicit_secrets_are_still_redacted_in_file_and_uri_context(self) -> None:
+        text = 'API_KEY="D3qS5m7iL9aNb1VXe6Yp/u0k+T2Rc4Gw8zHfMs0Qv9E="'
+        self.assertEqual(redact_secrets(text), (f'API_KEY="{SECRET_VALUE}"', 1))
+        text = "https://example.com/artifacts/ghp_12345678901234567890.json"
+        self.assertEqual(
+            redact_secrets(text), (f"https://example.com/artifacts/{SECRET_VALUE}.json", 1)
+        )
+        text = "https://example.com/?token=D3qS5m7iL9aNb1VXe6Yp/u0k+T2Rc4Gw8zHfMs0Qv9E="
+        self.assertEqual(redact_secrets(text), (f"https://example.com/?token={SECRET_VALUE}", 1))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from memory_fabric.paths import local_memory_dir, memory_store_dir
 from memory_fabric.security import redact_secrets
 from memory_fabric.storage._shared import (
     PRIORITY_ORDER,
+    _is_ignored_local_memory_path,
     _path_to_store_path,
     _resolve_store_file,
     estimate_tokens,
@@ -37,14 +38,15 @@ from memory_fabric.storage.close import (
 from memory_fabric.storage.hygiene import (
     demote_sibling_next_session_files,
     high_priority_inflation,
-    is_live_handoff_path,
+    is_handoff_path,
     is_posture_path,
     is_weak_summary,
     looks_complete_path,
     looks_resolved_text,
-    sibling_high_handoffs,
     store_priority_counts,
+    update_handoff_slot,
 )
+from memory_fabric.storage.ranking import is_commit_capture
 from memory_fabric.templates import now_iso
 
 _MAP_REGEN_DEBOUNCE_SEC = 2.0
@@ -124,10 +126,13 @@ def write_memory_store(
         raise ValueError("close_kind must be 'update' or 'revision'")
 
     path = _resolve_store_file(cwd, store_path)
+    store_root = memory_store_dir(cwd)
+    store_path = _path_to_store_path(store_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     with locked_file(path):
         recovery_warning: str | None = None
+        previous_metadata: dict | None = None
         needs_fresh_metadata = not path.exists()
         if path.exists():
             try:
@@ -149,6 +154,7 @@ def write_memory_store(
                     f"Existing {store_path} could not be read ({exc}) and was fully replaced."
                 )
             else:
+                previous_metadata = dict(metadata)
                 if mode == "replace":
                     # `review_status` is derived state (stamped by verify/dream);
                     # a full rewrite starts clean unless the caller re-supplies it.
@@ -168,10 +174,12 @@ def write_memory_store(
 
         # Check if the input content starts with frontmatter, and extract it
         input_body = content
+        incoming_priority = priority is not None
         if content.lstrip().startswith("---"):
             try:
                 input_meta, parsed_body = parse_frontmatter(content)
                 input_body = parsed_body
+                incoming_priority = incoming_priority or "priority" in input_meta
                 for k, v in input_meta.items():
                     if k not in {"store_path", "last_updated", "schema_version"}:
                         metadata[k] = v
@@ -196,15 +204,37 @@ def write_memory_store(
         if priority is not None:
             metadata["priority"] = priority
         metadata.setdefault("priority", "medium")
-        if looks_complete_path(store_path) and str(metadata.get("priority")) != "low":
-            metadata["priority"] = "low"
-            warnings.append(
-                f"{store_path} looks finished (`-complete`); stored as priority=low "
-                "so it does not compete with live handoffs."
-            )
+        explicit_role = str(metadata.get("role") or "")
+        if is_handoff_path(store_path, role=explicit_role):
+            metadata["role"] = "handoff"
+            # A new top-level handoff gets the category's default lane. Older
+            # handoffs without a lane still need an explicit closure decision.
+            lane = metadata.get("lane")
+            has_lane = isinstance(lane, str) and bool(lane.strip())
+            if needs_fresh_metadata and store_path.count("/") == 1 and not has_lane:
+                metadata["lane"] = "default"
+        exempt = explicit_role.strip().lower() == "steering" or is_posture_path(
+            store_path, role=explicit_role
+        )
+        ephemeral = looks_complete_path(store_path) or store_path.startswith("episodic/")
+        if (
+            not exempt
+            and ephemeral
+            and not incoming_priority
+            and metadata.get("priority") == "high"
+        ):
+            metadata["priority"] = "medium"
+            warnings.append(f"{store_path} inherited high priority; stored as priority=medium.")
         elif (
-            looks_resolved_text(redacted) or looks_resolved_text(str(metadata.get("summary") or ""))
-        ) and str(metadata.get("priority")) == "high":
+            needs_fresh_metadata
+            and not exempt
+            and not ephemeral
+            and metadata.get("priority") == "high"
+            and (
+                looks_resolved_text(redacted)
+                or looks_resolved_text(str(metadata.get("summary") or ""))
+            )
+        ):
             metadata["priority"] = "low"
             warnings.append(
                 f"{store_path} reads as resolved/historical; stored as priority=low "
@@ -216,8 +246,8 @@ def write_memory_store(
         if evidence is not None:
             metadata["evidence"] = evidence
         # Honour supersedes: in content frontmatter when the caller embedded it.
-        if "supersedes" in metadata and supersedes is None:
-            raw = metadata.pop("supersedes")
+        raw = metadata.pop("supersedes", None)
+        if supersedes is None and raw is not None:
             if isinstance(raw, list):
                 supersedes = [str(x) for x in raw]
             elif raw:
@@ -264,6 +294,12 @@ def write_memory_store(
                 new_body = ""
                 changed = False
 
+        if not changed and previous_metadata is not None:
+            # An append can update metadata without adding new body lines.
+            changed = {
+                **metadata,
+                "last_updated": previous_metadata.get("last_updated"),
+            } != previous_metadata
         if changed:
             first_line = new_body.strip().split("\n")[0].strip() if new_body.strip() else ""
             heading = first_line.lstrip("#").strip()
@@ -278,10 +314,9 @@ def write_memory_store(
 
             path.write_text(dump_frontmatter(metadata, new_body), encoding="utf-8")
 
-    store_root = memory_store_dir(cwd)
     writer_role = role_for_store_path(store_path, role=str(metadata.get("role") or "") or None)
     named_closes = parse_supersedes_paths(redacted if changed else content, explicit=supersedes)
-    if changed and named_closes:
+    if named_closes and path.is_file():
         for target in named_closes:
             if target == store_path:
                 continue
@@ -315,7 +350,14 @@ def write_memory_store(
                     "close a later claim)."
                 )
                 continue
-            if close_store_file(store_root, target, successor=store_path, close_kind=kind):
+            if close_store_file(
+                store_root,
+                target,
+                successor=store_path,
+                close_kind=kind,
+                demote=target_role == "handoff",
+                writer_metadata=metadata,
+            ):
                 warnings.append(
                     f"Closed `{target}` with superseded_by: {store_path} (close_kind={kind})."
                 )
@@ -326,6 +368,22 @@ def write_memory_store(
             f"`{store_path}` says a memory was superseded in prose but has no "
             "`supersedes:` field — queue it for review; nothing was closed."
         )
+
+    closed_handoffs: list[str] = []
+    if path.is_file() and writer_role == "handoff":
+        closed_handoffs, open_unscoped = update_handoff_slot(
+            store_root, store_path, explicit=bool(named_closes or supersedes), close_kind=kind
+        )
+        if closed_handoffs:
+            warnings.append(
+                f"Closed prior handoff(s) in the same lane: {', '.join(closed_handoffs)}."
+            )
+        if open_unscoped:
+            sample = ", ".join(open_unscoped[:5])
+            extra = f" (+{len(open_unscoped) - 5} more)" if len(open_unscoped) > 5 else ""
+            warnings.append(
+                f"Unscoped open handoff(s): {sample}{extra}. Name exact paths with supersedes."
+            )
 
     if changed and is_posture_path(store_path, role=str(metadata.get("role") or "") or None):
         keep_paths: list[str] = []
@@ -350,18 +408,12 @@ def write_memory_store(
                 "further high writes stop discriminating in retrieval. "
                 "Use medium unless this is a live constraint."
             )
-        if is_live_handoff_path(store_path, role=str(metadata.get("role") or "") or None):
-            siblings = sibling_high_handoffs(store_root, store_path)
-            if siblings:
-                sample = ", ".join(siblings[:5])
-                extra = f" (+{len(siblings) - 5} more)" if len(siblings) > 5 else ""
-                warnings.append(
-                    f"Other high-priority *handoff files still exist under the same "
-                    f"prefix: {sample}{extra}. Demote finished waves to low, or stamp "
-                    f"superseded_by: {store_path} on the previous handoff."
-                )
-
-    if changed:
+    if closed_handoffs:
+        _last_map_regen.pop(f"{cwd}:{store_path.split('/', 1)[0]}", None)
+    # A passive commit capture must leave only its per-commit note for Git.
+    # Dreaming refreshes the shared episodic map separately.
+    passive_capture = metadata.get("source") == "passive-capture" and is_commit_capture(store_path)
+    if (changed or closed_handoffs) and not passive_capture:
         _maybe_regen_map(cwd, store_path)
 
     return {
@@ -430,7 +482,11 @@ def list_memory_store(
         return {"entries": [], "total": 0, "warnings": ["Memory store not found."]}
 
     for path in sorted(store_root.rglob("*.md")):
-        if not path.is_file() or path.name == "index.md":
+        if (
+            not path.is_file()
+            or path.name == "index.md"
+            or _is_ignored_local_memory_path(store_root.parent, path)
+        ):
             continue
 
         sp = _path_to_store_path(store_root, path)

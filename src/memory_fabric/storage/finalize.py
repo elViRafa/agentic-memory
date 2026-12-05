@@ -5,12 +5,7 @@ git context gathering, and finalizing a candidate store's consolidation result.
 
 from __future__ import annotations
 
-import contextlib
-import json
 import os
-import re
-import subprocess
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,21 +13,23 @@ from memory_fabric.contracts import DreamConsolidation, DreamResult
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.llm import call_llm
 from memory_fabric.security import redact_secrets
+from memory_fabric.storage._dream_inputs import _get_git_diff as _get_git_diff
+from memory_fabric.storage._dream_inputs import _is_llm_ready as _is_llm_ready
+from memory_fabric.storage._dream_inputs import _parse_llm_json_response as _parse_llm_json_response
+from memory_fabric.storage._dream_inputs import _summarize_diff as _summarize_diff
+from memory_fabric.storage._dream_inputs import (
+    build_consolidation_prompt as build_consolidation_prompt,
+)
+from memory_fabric.storage._dream_lifecycle import _update_candidate_lifecycle
 from memory_fabric.storage._shared import (
     SECTION_PATTERN,
     _get_section_key,
     _is_generated_file,
     _is_ignored_local_memory_path,
     _iter_markdown_files,
-    _should_skip_diff_path,
     _validate_store_path,
 )
-from memory_fabric.storage.close import (
-    clear_age_only_stale_on_standing,
-    is_standing_role,
-    live_posture_body,
-    role_for_section_key,
-)
+from memory_fabric.storage._shared import _should_skip_diff_path as _should_skip_diff_path
 from memory_fabric.storage.consolidation import (
     _apply_candidate_to_live,
     _build_rewrite_tasks,
@@ -44,10 +41,6 @@ from memory_fabric.storage.contradictions import (
     detect_contradictions,
     pack_contradiction_messages,
     write_contradiction_report,
-)
-from memory_fabric.storage.hygiene import (
-    demote_sibling_next_session_files,
-    is_posture_path,
 )
 from memory_fabric.storage.maps import regenerate_maps
 from memory_fabric.templates import build_empty_section, now_iso
@@ -118,203 +111,6 @@ def _pack_surface_unchanged(memory_dir: Path, candidate_root: Path) -> bool:
         if live_cmp != cand_cmp or live_body.strip("\n") != cand_body.strip("\n"):
             return False
     return True
-
-
-def _is_llm_ready(context: Any = None) -> bool:
-    provider = (os.environ.get("MEMORY_FABRIC_LLM_PROVIDER") or "").strip().lower()
-    if provider:
-        if provider == "gemini" and os.environ.get("GEMINI_API_KEY"):
-            return True
-        if provider == "openai" and os.environ.get("OPENAI_API_KEY"):
-            return True
-        if provider == "anthropic" and os.environ.get("ANTHROPIC_API_KEY"):
-            return True
-        if provider == "ollama":
-            return True
-    if context is not None:
-        client_params = getattr(context.session, "client_params", None)
-        if (
-            client_params is not None
-            and getattr(client_params, "capabilities", None) is not None
-            and getattr(client_params.capabilities, "sampling", None) is not None
-        ):
-            return True
-    return False
-
-
-def _parse_llm_json_response(llm_response: str) -> dict[str, Any]:
-    cleaned_resp = llm_response.strip()
-    resp_data = None
-    try:
-        resp_data = json.loads(cleaned_resp)
-    except json.JSONDecodeError:
-        start = cleaned_resp.find("{")
-        end = cleaned_resp.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            with contextlib.suppress(json.JSONDecodeError):
-                resp_data = json.loads(cleaned_resp[start : end + 1])
-
-    if resp_data is None:
-        import re
-
-        blocks = re.findall(r"```(?:json)?\s*(.*?)\s*```", cleaned_resp, re.DOTALL)
-        for block in blocks:
-            try:
-                resp_data = json.loads(block.strip())
-                break
-            except json.JSONDecodeError:
-                pass
-
-    if resp_data is None:
-        resp_data = json.loads(cleaned_resp)
-    return resp_data
-
-
-def _summarize_diff(diff_text: str, per_file: int = 1500, total_cap: int = 6000) -> str:
-    """Budget a raw ``git diff`` per file instead of one global cut.
-
-    Each file's hunk is truncated to ``per_file`` chars; generated/lock/vendored
-    files are elided to a one-line marker; the whole thing is capped at
-    ``total_cap``. This keeps signal from many changed files instead of letting
-    a single large file consume the entire window.
-    """
-    parts = re.split(r"(?m)(?=^diff --git )", diff_text)
-    kept: list[str] = []
-    used = 0
-    for part in parts:
-        if not part.strip():
-            continue
-        match = re.match(r"diff --git a/(.+?) b/(.+)", part)
-        path = match.group(2).strip() if match else ""
-        if path and _should_skip_diff_path(path):
-            kept.append(
-                f"diff --git a/{path} b/{path}\n... [skipped: generated/lock/vendored] ...\n"
-            )
-            continue
-        if len(part) > per_file:
-            part = part[:per_file] + f"\n... [file diff truncated at {per_file} chars] ...\n"
-        if used + len(part) > total_cap:
-            kept.append("... [remaining diff truncated due to total size] ...\n")
-            break
-        kept.append(part)
-        used += len(part)
-    return "".join(kept)
-
-
-def build_consolidation_prompt(
-    sections_data: dict[str, str],
-    git_diff_text: str,
-    session_text: str,
-    tool_calls_text: str,
-    include_summaries: bool,
-) -> str:
-    """Single source of truth for the Dreaming consolidation prompt.
-
-    Store-first + capture-reliability: the prompt asks the LLM not only to
-    consolidate existing memory but to EXTRACT new store entries from the diff
-    and transcripts — the mechanism that turns a raw commit trail into durable,
-    categorized memories.
-    """
-    prompt = (
-        "You are an AI memory consolidation assistant. Below is the project memory index and section bodies.\n"
-        "Review the sections to: (1) merge redundant facts or guidelines, (2) resolve overlapping points, "
-        "(3) check for contradiction warnings between files (opposing decisions, "
-        "reversed requirements such as PRD/ADR rollbacks, incompatible numbers) "
-        "and list them without choosing a winner, and (4) incorporate recent Git logs/transcripts if provided.\n"
-        "Specifically, extract dates, specific IDs, and missing metadata from the recent transcripts or logs "
-        "to enrich the relevant memory sections. If a memory file is outdated or stale, clean it up or propose removing "
-        "redundancies.\n"
-        "(5) EXTRACT NEW MEMORIES: when the Git diff, commits, or transcripts contain durable facts absent from memory "
-        "— decisions made and their rationale, bugs fixed, architectural choices, APIs to avoid — propose them as NEW "
-        "entries under `store/<category>/<slug>` keys in `consolidated_files` (lowercase slug, e.g. "
-        "`store/decisions/jwt-refresh`). Do not restrict yourself to editing existing sections.\n"
-        "Note: sections with `local/` prefix are flat top-level memory files, and sections with `store/` prefix "
-        "are semantic memory store files located in nested directories. Preserve the exact key prefixes in your response.\n\n"
-    )
-    if git_diff_text:
-        prompt += f"Recent Git Diff/Logs:\n{git_diff_text}\n\n"
-    if session_text:
-        prompt += f"Recent Session Transcripts:\n{session_text}\n\n"
-    if tool_calls_text:
-        prompt += f"Recent Tool Calls:\n{tool_calls_text}\n\n"
-
-    prompt += "Active Project Memory Sections:\n" + json.dumps(sections_data, indent=2) + "\n\n"
-    prompt += (
-        "Output a JSON object ONLY, with no surrounding markdown or explanation, matching this schema:\n"
-        "{\n"
-        '  "consolidated_files": {\n'
-        '    "section_name": "clean markdown body text",\n'
-        "    ...\n"
-        "  },\n"
-    )
-    if include_summaries:
-        prompt += (
-            '  "summaries": {\n'
-            '    "section_name": "concise 1-sentence summary (under 150 chars) mapping the section name to summary text",\n'
-            "    ...\n"
-            "  },\n"
-        )
-    prompt += (
-        '  "contradictions": ["description of contradiction", ...],\n'
-        '  "warnings": ["warning note", ...]\n'
-        "}"
-    )
-    return prompt
-
-
-def _get_git_diff(cwd: str) -> str:
-    try:
-        res = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=5.0,
-        )
-        if res.returncode != 0 or "true" not in res.stdout.lower():
-            return ""
-
-        git_info = []
-
-        # Git diff
-        res_diff = subprocess.run(
-            ["git", "diff", "HEAD"],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=5.0,
-        )
-        if res_diff.returncode == 0 and res_diff.stdout.strip():
-            diff_text = _summarize_diff(res_diff.stdout)
-            git_info.append("=== Git Working Copy Diff ===\n" + diff_text)
-
-        # Git recent log
-        res_log = subprocess.run(
-            ["git", "log", "-n", "5", "--oneline"],
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=5.0,
-        )
-        if res_log.returncode == 0 and res_log.stdout.strip():
-            git_info.append("=== Recent Git Commits ===\n" + res_log.stdout)
-
-        return "\n\n".join(git_info)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
 
 
 async def _process_and_finalize_candidate(
@@ -436,15 +232,24 @@ async def _process_and_finalize_candidate(
     # Index surface shows open review count — not truncated polarity spam.
     # Full advisory list stays in evals/contradictions.json.
     dream_contradictions: list[str] = []
+    migrated_reviews: list[str] = []
     try:
         from memory_fabric.storage.review import (
-            count_pending_reviews,
+            count_pending_proposals,
+            migrate_legacy_reviews,
             queue_contradiction_reviews,
             queue_prose_superseded_reviews,
         )
 
-        queued = queue_contradiction_reviews(cwd, det_hits)
-        prose_queued = queue_prose_superseded_reviews(cwd)
+        queued = []
+        prose_queued = []
+        if apply:
+            migrated_reviews, migration_warnings = migrate_legacy_reviews(cwd)
+            warnings.extend(migration_warnings)
+            queued = queue_contradiction_reviews(cwd, det_hits)
+            prose_queued = queue_prose_superseded_reviews(cwd)
+        if migrated_reviews:
+            warnings.append(f"Retired {len(migrated_reviews)} legacy review file(s).")
         if queued:
             warnings.append(
                 f"Queued {len(queued)} contradiction review(s); "
@@ -455,13 +260,14 @@ async def _process_and_finalize_candidate(
                 f"Queued {len(prose_queued)} prose-superseded review(s); "
                 "promote after naming the successor."
             )
-        pending_n = count_pending_reviews(cwd)
+        pending_n = count_pending_proposals(cwd)
         if pending_n:
             dream_contradictions = [
                 f"{pending_n} contradiction/prose review(s) pending; "
                 "promote_review writes superseded_by. "
                 f"Full detector list: evals/contradictions.json ({contradiction_count} hit(s))."
             ]
+            warnings.append(f"{pending_n} review proposal(s) pending. Run ai-memory review.")
         elif contradiction_count:
             dream_contradictions = [
                 f"{contradiction_count} contradiction hit(s) recorded in "
@@ -557,84 +363,7 @@ async def _process_and_finalize_candidate(
             except Exception as exc:  # noqa: BLE001 - reported via warnings, not swallowed.
                 warnings.append(f"Failed to generate summary for `{path.name}`: {exc}")
 
-    # Age is not truth for standing roles. Clear age-only stale on steering /
-    # decisions / schemas / architecture when there is no successor. Other
-    # roles may still receive a soft age stamp for doctor visibility, but
-    # dream paraphrases no longer clear it via last_updated refresh.
-    cleared = clear_age_only_stale_on_standing(candidate_root)
-    for key in cleared[:10]:
-        warnings.append(
-            f"Cleared age-only stale on standing section `{key}` "
-            "(no superseded_by; age is not truth)."
-        )
-    if len(cleared) > 10:
-        warnings.append(f"…and {len(cleared) - 10} more age-only stale clears.")
-
-    now_dt = datetime.now(UTC)
-    for path in _iter_markdown_files(candidate_root):
-        if path.name == "index.md" or _is_ignored_local_memory_path(candidate_root, path):
-            continue
-        if _is_generated_file(path):
-            continue
-        try:
-            metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
-            key = _get_section_key(candidate_root, path)
-            role = role_for_section_key(key, role=str(metadata.get("role") or "") or None)
-            if is_standing_role(role):
-                # Standing decisions / steering are never age-stamped.
-                continue
-            lu_str = metadata.get("last_updated")
-            status = str(metadata.get("review_status") or "").strip().lower()
-            if not lu_str:
-                continue
-            if str(metadata.get("superseded_by") or "").strip():
-                continue
-            lu_dt = datetime.fromisoformat(lu_str.replace("Z", "+00:00"))
-            if lu_dt.tzinfo is None:
-                lu_dt = lu_dt.replace(tzinfo=UTC)
-            age_days = (now_dt - lu_dt).days
-            if age_days > 30 and status != "stale":
-                metadata["review_status"] = "stale"
-                path.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
-                warnings.append(
-                    f"Section `{key}` has not been updated in over 30 days and is marked as stale."
-                )
-            elif age_days <= 30 and status == "stale":
-                metadata.pop("review_status", None)
-                path.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
-                warnings.append(f"Cleared sticky stale on `{key}` (last_updated within 30 days).")
-        except (OSError, UnicodeDecodeError, FrontmatterError, ValueError) as exc:
-            warnings.append(f"Skipped staleness check for {path.name}: {exc}")
-
-    # Demote historical next-session siblings when a current-posture file exists,
-    # except paths the live posture slice still names.
-    candidate_store = candidate_root / "memory-store"
-    if candidate_store.is_dir():
-        for path in _iter_markdown_files(candidate_store):
-            if path.name == "index.md":
-                continue
-            try:
-                metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, FrontmatterError):
-                continue
-            store_path = str(metadata.get("store_path") or "")
-            if not store_path:
-                rel = path.relative_to(candidate_store).as_posix()
-                store_path = rel[:-3] if rel.endswith(".md") else rel
-            if not is_posture_path(store_path, role=str(metadata.get("role") or "") or None):
-                continue
-            if str(metadata.get("superseded_by") or "").strip():
-                continue
-            _packed, keep_paths = live_posture_body(body)
-            demoted = demote_sibling_next_session_files(
-                candidate_store, store_path, keep_paths=keep_paths
-            )
-            if demoted:
-                sample = ", ".join(demoted[:5])
-                warnings.append(
-                    f"Dream demoted next-session siblings of `{store_path}` "
-                    f"to low + superseded_by: {sample}."
-                )
+    _update_candidate_lifecycle(candidate_root, warnings)
 
     # Store-first model: rebuild root maps as generated views over memory-store/.
     # Runs in the candidate root (changes flow through the normal diff/apply) and
@@ -711,7 +440,7 @@ async def _process_and_finalize_candidate(
     elif not os.environ.get("MEMORY_FABRIC_LLM_PROVIDER"):
         warnings.append("No LLM provider configured; ran local maintenance only.")
 
-    changed = False
+    changed = bool(migrated_reviews)
 
     # Check if consolidated_memory.md actually changed
     source_compiled = candidate_root / "consolidated_memory.md"
@@ -746,6 +475,10 @@ async def _process_and_finalize_candidate(
             _apply_candidate_to_live(memory_dir, candidate_root, affected_files)
             changed = True
             _mark_dream_apply(memory_dir)
+
+    if migrated_reviews:
+        affected_files = sorted(set(affected_files).union(migrated_reviews))
+        _mark_dream_apply(memory_dir)
 
     if apply:
         # Retention (P-11): every dream leaves one snapshot + one candidate

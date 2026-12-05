@@ -7,9 +7,9 @@ alwaysApply: true
 
 0. **If the memory-fabric MCP tools are NOT available in this session, skip this memory protocol entirely** — do NOT substitute another memory system for it. Any Project Directives block (in this file, or in a generated `project-directives` rule file) still applies in full; missing MCP tools never excuse ignoring project rules.
 
-1. **Startup:** call `read_combined_context_tool(cwd="<absolute project root>")` unless the MCP Resource `memory-fabric://context/<encoded-cwd>` was already auto-fetched. Skip a second dump.
-2. **Writes:** use `write_memory_store_tool` for facts. Never raw file tools into `.ai-memory/` (except hand-curated `role: steering` directives). Cursor hooks will deny store writes and redirect here.
-3. **Retrieval:** `keyword_search_tool` or `context_for_task_tool` for the task; `read_memory_store_tool` for a full file. Do not re-dump combined context mid-session.
+1. **Startup:** pass the known Turn-1 task as `query` to `read_combined_context_tool` with the absolute project root. Use `context_for_task_tool` with the query and comma-separated `files_open` when files are known. When the task is unknown, load steering and maps with `read_combined_context_tool(cwd=...)` unless the context resource was already auto-fetched.
+2. **Writes:** use `write_memory_store_tool` for facts. Never raw file tools into `.ai-memory/` (except hand-curated `role: steering` directives). With Cursor hooks installed (`ai-memory install --client cursor --with-hooks`), raw store writes are denied and redirected here.
+3. **Retrieval:** `keyword_search_tool` for a sentence or a keyword (content words, one hit per file); `context_for_task_tool` to pack a file into a token budget; `read_memory_store_tool` for a full file. Do not re-dump combined context mid-session.
 4. **Session end:** `write_session_journal_tool` before the last response (skip only trivial Q&A).
 
 Full protocol (on demand): `.agents/rules/memory-store.md`

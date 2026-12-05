@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+from memory_fabric.cli import main
 from memory_fabric.eval import evaluate_memory_fabric as _async_evaluate_memory_fabric
 from memory_fabric.frontmatter import parse_frontmatter
 from memory_fabric.storage import (
     initialize_memory_fabric,
+    keyword_search,
     verify_evidence,
     write_memory_store,
 )
@@ -61,21 +65,36 @@ class VerifyEvidenceTests(unittest.TestCase):
             metadata, _ = parse_frontmatter(store_file.read_text(encoding="utf-8"))
             self.assertEqual(metadata.get("review_status"), "broken-evidence")
 
-    def test_line_beyond_file_length_is_flagged(self) -> None:
+    def test_stale_line_replaces_broken_marker_and_restores_recall(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             initialize_memory_fabric(temp)
-            (Path(temp) / "short.py").write_text("one line\n", encoding="utf-8")
             write_memory_store(
                 temp,
                 "architecture/line-ref",
-                "Cites a line past EOF.",
+                "The ledger reconcile invariant cites a line past EOF.",
                 title="Line Ref",
                 evidence=["short.py:999"],
             )
+            self.assertFalse(verify_evidence(temp)["ok"])
+            self.assertNotIn(
+                "store:architecture/line-ref",
+                [hit["section"] for hit in keyword_search(temp, "ledger reconcile invariant")],
+            )
+            (Path(temp) / "short.py").write_text("one line\n", encoding="utf-8")
 
             result = verify_evidence(temp)
-            self.assertFalse(result["ok"])
-            self.assertIn("999", result["broken"][0]["problems"][0])
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["broken"], [])
+            self.assertIn("999", result["stale_lines"][0]["problems"][0])
+            store_file = Path(temp) / ".ai-memory/memory-store/architecture/line-ref.md"
+            metadata, _ = parse_frontmatter(store_file.read_text(encoding="utf-8"))
+            self.assertEqual(metadata["review_status"], "stale-line")
+            self.assertIn(
+                "store:architecture/line-ref",
+                [hit["section"] for hit in keyword_search(temp, "ledger reconcile invariant")],
+            )
+            (Path(temp) / "short.py").write_text("one line\n" * 999, encoding="utf-8")
+            self.assertEqual(verify_evidence(temp)["cleared"], ["store/architecture/line-ref"])
 
     def test_no_mark_leaves_file_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -96,10 +115,84 @@ class VerifyEvidenceTests(unittest.TestCase):
                 "architecture/pr-ref",
                 "x",
                 title="PR Ref",
-                evidence=["pr:123", "https://example.com/thing"],
+                evidence=[
+                    "pr:123",
+                    "https://example.com/thing",
+                    "hf://org/model",
+                    "s3://bucket/asset",
+                    "~/outside/file.py",
+                    "~\\outside\\file.py",
+                ],
             )
             result = verify_evidence(temp)
             self.assertTrue(result["ok"])
+            self.assertEqual(len(result["skipped"]), 6)
+
+    def test_store_references_resolve_in_the_selected_store(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as snapshot:
+            initialize_memory_fabric(temp)
+            initialize_memory_fabric(snapshot)
+            write_memory_store(snapshot, "fine-tuning/some-note", "Snapshot-only target.")
+            write_memory_store(
+                snapshot,
+                "decisions/ref",
+                "Cites another note in three ways.",
+                evidence=[
+                    "fine-tuning/some-note",
+                    "store:fine-tuning/some-note",
+                    ".ai-memory/memory-store/fine-tuning/some-note.md",
+                ],
+            )
+            snapshot_memory = Path(snapshot) / ".ai-memory"
+            result = verify_evidence(temp, mark_broken=False, memory_dir=snapshot_memory)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["skipped"], [])
+            self.assertEqual(result["checked_files"], 1)
+
+            write_memory_store(
+                snapshot,
+                "decisions/missing",
+                "Missing citation.",
+                evidence=["store:fine-tuning/not-here"],
+            )
+            result = verify_evidence(temp, mark_broken=False, memory_dir=snapshot_memory)
+            self.assertFalse(result["ok"])
+            self.assertEqual(
+                result["broken"][0]["problems"], ["store entry not found: fine-tuning/not-here"]
+            )
+
+    def test_cli_check_modes_preserve_bytes_and_only_apply_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            initialize_memory_fabric(temp)
+            write_memory_store(temp, "decisions/ref", "Missing citation.", evidence=["missing.py"])
+            store_file = Path(temp) / ".ai-memory/memory-store/decisions/ref.md"
+            original = store_file.read_bytes()
+            argv = ["--cwd", temp, "--json", "verify"]
+
+            for flags in ([], ["--check"], ["--no-mark"]):
+                with self.subTest(flags=flags), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(main(argv + flags), 1)
+                    self.assertEqual(json.loads(output.getvalue())["marked_broken"], [])
+                    self.assertEqual(store_file.read_bytes(), original)
+
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*argv, "--apply"]), 1)
+                self.assertEqual(
+                    json.loads(output.getvalue())["marked_broken"], ["store/decisions/ref"]
+                )
+            self.assertNotEqual(store_file.read_bytes(), original)
+
+            (Path(temp) / "missing.py").write_text("", encoding="utf-8")
+            write_memory_store(
+                temp,
+                "decisions/ref",
+                "Advisory citation.",
+                evidence=["missing.py:999"],
+                mode="replace",
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*argv, "--check"]), 0)
+                self.assertEqual(len(json.loads(output.getvalue())["stale_lines"]), 1)
 
     def test_commit_ref_checked_against_real_repo(self) -> None:
         git = None
