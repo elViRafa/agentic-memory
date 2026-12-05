@@ -384,6 +384,11 @@ class IndexBuriedFileTests(unittest.TestCase):
 
 
 class SemanticSearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(
+            mock.patch("memory_fabric.storage.ranking.recency_weight", return_value=1.0)
+        )
+
     def tearDown(self) -> None:
         from memory_fabric.storage.semantic import set_embedder
 
