@@ -18,11 +18,12 @@ CURSOR = ".cursor/rules/memory-fabric.mdc"
 
 
 def snapshot(root):
-    return {
-        p.relative_to(root).as_posix(): p.read_bytes()
-        for p in root.rglob("*")
-        if p.is_file() and ".git" not in p.parts and "private" not in p.parts
-    }
+    files = {}
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if path.is_file() and ".git" not in relative.parts and "private" not in relative.parts:
+            files[relative.as_posix()] = path.read_bytes()
+    return files
 
 
 @pytest.fixture
@@ -34,6 +35,9 @@ def legacy(tmp_path):
 
 
 def test_fresh_hybrid_delivery_and_reinit(tmp_path):
+    # macOS temporary projects can sit below the system's /private directory.
+    tmp_path = tmp_path / "private" / "project"
+    tmp_path.mkdir(parents=True)
     cwd = str(tmp_path)
     initialize_memory_fabric(cwd)
     first = snapshot(tmp_path)
