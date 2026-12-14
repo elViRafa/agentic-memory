@@ -189,6 +189,7 @@ class DoctorResult(TypedDict):
     errors: list[str]
     warnings: list[str]
     checked_files: list[str]
+    agents: NotRequired[dict[str, Any]]
 
 
 class ConflictResolution(TypedDict):

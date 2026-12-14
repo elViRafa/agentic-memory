@@ -120,8 +120,7 @@ def sync_git_hooks(
         ],
         "pre-commit": [
             '  echo "Syncing Memory Fabric Agent Rules..."',
-            '  "$MEMORY_FABRIC_BIN" sync-agents || echo "memory-fabric: sync-agents failed (non-fatal)" >&2',
-            "  git add -A .agents/rules/ .cursor/rules/ .windsurf/rules/ AGENTS.md CLAUDE.md .github/copilot-instructions.md 2>/dev/null || true",
+            '  "$MEMORY_FABRIC_BIN" sync-agents --stage-generated || echo "memory-fabric: sync or staging needs attention (non-fatal)" >&2',
         ],
     }
     for name, commands in actions.items():

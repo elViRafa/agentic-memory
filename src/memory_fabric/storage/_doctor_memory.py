@@ -528,7 +528,7 @@ def _check_stale_fabric_blocks(cwd: str, warnings: list[str]) -> None:
             (DIRECTIVES_BLOCK_START, DIRECTIVES_BLOCK_END),
         )
     ]
-    for relative in ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"):
+    for relative in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md"):
         path = root / relative
         if not path.exists():
             continue
@@ -547,7 +547,7 @@ def _check_stale_fabric_blocks(cwd: str, warnings: list[str]) -> None:
             )
 
 
-def _check_ignored_agent_files(cwd: str, warnings: list[str]) -> None:
+def _check_ignored_agent_files(cwd: str, warnings: list[str], candidates: list[str]) -> None:
     """Flag generated agent files the host repo's .gitignore excludes.
 
     These files are the entire delivery mechanism: a teammate (or a CI agent,
@@ -563,18 +563,7 @@ def _check_ignored_agent_files(cwd: str, warnings: list[str]) -> None:
     here, since a committed file is delivered regardless of the ignore rule.
     """
     root = project_root(cwd)
-    candidates = [
-        "AGENTS.md",
-        "CLAUDE.md",
-        ".github/copilot-instructions.md",
-        ".agents/rules/memory-store.md",
-        ".agents/rules/dreaming.md",
-        ".agents/rules/project-directives.md",
-        ".cursor/rules/memory-fabric.mdc",
-        ".cursor/rules/project-directives.mdc",
-        ".windsurf/rules/memory-fabric.md",
-        ".windsurf/rules/project-directives.md",
-    ]
+
     existing = [rel for rel in candidates if (root / rel).exists()]
     if not existing:
         return
@@ -585,6 +574,9 @@ def _check_ignored_agent_files(cwd: str, warnings: list[str]) -> None:
     # git binary all surface as None here — all three mean "no warning", so the
     # single call needs no branching around it.
     ignored_out = _git(str(root), "check-ignore", "--", *existing)
+    untracked = _git(str(root), "ls-files", "--others", "--exclude-standard", "--", *existing)
+    if untracked:
+        warnings.append("Generated agent files are untracked: " + ", ".join(untracked.splitlines()))
     undelivered = sorted(
         {line.strip() for line in (ignored_out or "").splitlines() if line.strip()}
     )

@@ -70,7 +70,10 @@ class IsolatedProjectTestCase(unittest.TestCase):
         # runneradmin) — see the same note in tests/test_migrate.py.
         self.temp = str(Path(self._temp_ctx.name).resolve())
         os.environ["MEMORY_FABRIC_HOME"] = self._home_ctx.name
+        # Simulate an installation predating layout selection.
+        (Path(self.temp) / ".ai-memory").mkdir()
         initialize_memory_fabric(self.temp)
+        self.assertEqual(sync_agent_rules(self.temp, check=True)["layout"], "legacy")
 
     def tearDown(self) -> None:
         os.environ.pop("MEMORY_FABRIC_HOME", None)

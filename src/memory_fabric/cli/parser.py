@@ -362,6 +362,28 @@ def build_parser(*, digest_only: bool = False) -> argparse.ArgumentParser:
         action="store_true",
         help="Remove exact copies of known legacy instruction templates",
     )
+    sync_agents_parser.add_argument(
+        "--layout",
+        choices=("legacy", "hybrid"),
+        help="Preview or migrate the project's agent layout",
+    )
+    sync_agents_parser.add_argument(
+        "--delivery",
+        action="append",
+        default=[],
+        metavar="CLIENT=METHOD",
+        help="Persist a hybrid client override (repeatable)",
+    )
+    sync_agents_parser.add_argument(
+        "--accept-shared-content",
+        action="store_true",
+        help="Allow reviewed handwritten AGENTS.md text to reach additional clients",
+    )
+    sync_agents_parser.add_argument(
+        "--stage-generated",
+        action="store_true",
+        help="Stage only synchronized paths that had no unstaged edits",
+    )
     global_parser = add_command("global", help="Manage user-wide Memory Fabric")
     global_commands = global_parser.add_subparsers(dest="global_command", required=True)
     global_commands.add_parser(

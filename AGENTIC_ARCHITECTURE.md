@@ -3,7 +3,7 @@
 ## 1. Overview
 Memory Fabric operates as an MCP (Model Context Protocol) server. While the server itself exposes tools (like `read_memory_store_tool`, `keyword_search_tool`, and `dream_tool`), AI agents still need to be taught *when* and *how* to use those tools. 
 
-We achieve this through a series of markdown-based instruction files (rules). Because different AI agents (e.g., GitHub Copilot, Claude Code, Cursor, Windsurf, Codex, Antigravity) look for instructions in different places, Memory Fabric maintains a diverse set of rule bindings to ensure universal compatibility.
+The delivery registry maps each client to native discovery, a supported file import, or self-contained instructions. Project configuration makes the output reproducible across machines.
 
 This document serves as the central registry for understanding how these rule files are structured and deployed.
 
@@ -11,7 +11,7 @@ This document serves as the central registry for understanding how these rule fi
 
 ## 2. Canonical Content Blocks (The Single Source of Truth)
 
-All platform-specific files are generated from exactly **two** canonical content blocks defined in `src/memory_fabric/templates.py`:
+The Python templates supply the common protocol, compact client variants and detailed Dreaming workflow. Steering files supply project policy.
 
 | Block | Purpose |
 |:---|:---|
@@ -22,34 +22,29 @@ These blocks contain **pure content** with no platform-specific formatting. Each
 
 ---
 
-## 3. The Rule Files Registry
+## 3. Delivery registry
 
-The following files are deployed into target repositories when a user runs `ai-memory init`:
+See the [client matrix and migration commands](README.md#agent-instructions-and-compatibility). The registry in `storage/agent_delivery.py` defines the supported methods for each client. A missing setting on an existing installation means legacy. Fresh installations select hybrid before creating the memory directory. Initialization, bootstrap, upgrade and hooks invoke the same synchronization path.
 
-| File Path | Target Agent(s) | Content | Format |
-| :--- | :--- | :--- | :--- |
-| **`AGENTS.md`** | Gemini CLI, Codex, Antigravity | Memory instructions | Root markdown with header |
-| **`.agents/rules/memory-store.md`** | Cline, generic IDE agents | Memory instructions | YAML frontmatter (`trigger: always_on`) |
-| **`.agents/rules/dreaming.md`** | Cline, generic IDE agents | Dreaming instructions | YAML frontmatter (`trigger: always_on`) |
-| **`.cursor/rules/memory-fabric.mdc`** | Cursor IDE | Memory + Dreaming (combined) | MDC frontmatter (`alwaysApply: true`) |
-| **`.windsurf/rules/memory-fabric.md`** | Windsurf IDE | Memory + Dreaming (combined) | Plain markdown |
-| **`CLAUDE.md`** | Claude Code | Memory + Dreaming (combined) | Root markdown (created or appended) |
-| **`.github/copilot-instructions.md`** | GitHub Copilot | Memory + Dreaming (combined) | GitHub directory (created or appended) |
+```toml
+[agents]
+layout = "hybrid"
 
-> **Note:** For Cursor and Windsurf, both the memory and dreaming instructions are combined into a single file to minimize rule count and context switching. For the `.agents/rules/` convention, they are kept separate since those agents support modular rule loading.
+[agents.delivery]
+claude = "import"
+gemini = "import"
+cursor = "native"
+copilot = "standalone"
+windsurf = "standalone"
+```
 
----
+This example opts into Claude imports and Cursor native discovery. Use the CLI to change delivery so the preview, review gate and migration backup run together. A native client reads the root file. Import files contain a managed `@AGENTS.md` line. Standalone clients receive their protocol and project directives directly. Generic rules, skills and the detailed Dreaming workflow remain available in every layout.
 
-## 4. Deployment Strategy
+## 4. Deployment strategy
 
-### Initial Deployment (`ai-memory init`)
-When a user runs the `initialize_memory_fabric()` function (via `ai-memory init`) inside a new target repository, the CLI automatically deploys all files from the registry above. For `CLAUDE.md` and `.github/copilot-instructions.md`, if the file already exists, the Memory Fabric instructions are **appended** (not overwritten) to preserve any existing content.
+Synchronization renders the expected files, checks managed markers and import paths, and compares the results with the working tree. A conflict stops the entire write. The preview includes proposed operations in `changes` and absolute paths in `would_change`. Application reports `synced_files`. Review any handwritten root content before using `--accept-shared-content`.
 
-### Synchronization (`ai-memory sync-agents`)
-The `sync_agent_rules()` function **regenerates** all platform-specific files directly from the canonical templates in `templates.py`. This approach:
-- Guarantees **perfect consistency** across all files
-- Only writes files that have actually changed (diff-aware)
-- Only ever touches the shared user files (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`) **inside managed marker blocks** — users can add project-specific context (build commands, architecture notes) above or below the markers and it is preserved byte-for-byte
+Explicit migrations back up affected paths in a private ZIP. Each replacement is atomic, with configuration written last. On a write or verification failure the process attempts to restore previously written paths. For manual recovery after an interruption, compare the ZIP's `original/` entries and `absent.json` with the working tree before restoring anything. Switching to `--layout legacy` regenerates the legacy layout and retains saved overrides.
 
 ### Managed Marker Blocks (v1.1)
 
@@ -65,7 +60,7 @@ The shared user files are not owned by Memory Fabric; only the content between m
 <!-- <<< memory-fabric:project-directives <<< -->
 ```
 
-Sync replaces a block if present, appends it if absent (and there is content for it), and removes it when its content is gone — never modifying anything outside the markers. Legacy pre-1.1 heading-to-EOF fabric blocks in `CLAUDE.md`/copilot are wrapped in markers once on the next sync; a legacy block in `AGENTS.md` is never rewritten — `ai-memory doctor` flags it as stale so the user deletes it by hand.
+Shared files keep their handwritten content outside these blocks. Use `--clean-legacy` for exact recognized historical templates. Customized rules require review.
 
 ### Project Directives (v1.1)
 
@@ -85,11 +80,11 @@ Two optional boolean frontmatter keys route each directive:
 | File | Format |
 |:---|:---|
 | `.agents/rules/project-directives.md` | `trigger: always_on` frontmatter |
-| `.cursor/rules/project-directives.mdc` | `description` + `alwaysApply: true` frontmatter |
+| `.cursor/rules/project-directives.mdc` | Only for standalone Cursor delivery |
 | `.windsurf/rules/project-directives.md` | `trigger: always_on` frontmatter |
-| `AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` | marker-managed block |
+| `AGENTS.md` and standalone client documents | Managed block |
 
-When no `sync: true` directive exists, the three generated files and the marker blocks are removed (clean teardown).
+Removing the last synchronized directive retires the generated directive files and their managed blocks.
 
 ### CI Drift Gate (`ai-memory sync-agents --check`)
 
@@ -102,10 +97,13 @@ When no `sync: true` directive exists, the three generated files and the marker 
 - **Stale legacy blocks:** fabric headings outside the managed markers in the shared user files are flagged for manual deletion.
 
 ### Automated Sync (Git Pre-Commit Hook)
-When `ai-memory init --install-hooks` is used, a `pre-commit` hook is installed that:
-1. Runs `ai-memory sync-agents` silently
-2. Stages all modified platform files via `git add`
-3. Ensures every commit has perfectly synchronized agent instructions
+The managed pre-commit hook calls `ai-memory sync-agents --stage-generated`. It stages only synchronized paths that had no unstaged changes. Failures are visible and nonfatal. Run the CI drift gate in a clean checkout.
+
+### Client validation
+
+Run `pytest tests/test_agent_delivery.py` for migration and delivery tests. Set `MEMORY_FABRIC_TEST_CODEX=1` with a compatible Codex CLI to inspect the actual model input in a disposable project. This test uses a synthetic identifier, an isolated configuration and no model call.
+
+Before changing a fallback default, test a disposable repository with a unique directive in a fresh session. Verify discovery without mentioning the instruction file, repeat with MCP disconnected and confirm the root rule is still available. With MCP enabled, inspect startup recall and the journal after a controlled edit. Check nested rules and Dreaming guidance. Record client versions and test Copilot Chat, review and cloud agent separately. A successful sync alone cannot establish client behavior.
 
 ---
 
@@ -114,5 +112,5 @@ When `ai-memory init --install-hooks` is used, a `pre-commit` hook is installed 
 If you are developing a new MCP tool for Memory Fabric:
 
 1. **Add to canonical blocks:** Update `MEMORY_INSTRUCTIONS` or `DREAMING_INSTRUCTIONS` in `src/memory_fabric/templates.py` with the new tool's usage instructions.
-2. **All files update automatically:** Since every platform file is generated from these blocks, a single edit propagates everywhere.
+2. Check compact rules and standalone fallbacks. Run synchronization and the delivery tests.
 3. **For complex tools:** If the new tool needs extensive documentation, consider creating a new canonical block (e.g., `VISUALIZATION_INSTRUCTIONS`) and adding it to the appropriate builder functions.

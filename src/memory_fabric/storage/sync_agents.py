@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from memory_fabric.locking import locked_file
 from memory_fabric.paths import local_memory_dir, project_root
 from memory_fabric.storage._shared import (
     _is_ignored_local_memory_path,
     _is_steering_file,
     _read_memory_path,
     _steering_sync_enabled,
+    estimate_tokens,
 )
+from memory_fabric.storage.agent_delivery import CLIENTS, policy, safe_path
+from memory_fabric.storage.agent_transaction import apply_changes, read
 from memory_fabric.templates import (
     DIRECTIVES_BLOCK_END,
     DIRECTIVES_BLOCK_START,
@@ -27,6 +33,7 @@ from memory_fabric.templates import (
     build_combined_instructions,
     build_cursor_directives,
     build_cursor_rule,
+    build_hybrid_instructions,
     build_project_directives_block,
     build_skills_index,
     build_windsurf_directives,
@@ -186,126 +193,339 @@ def _has_invalid_managed_markers(text: str) -> bool:
     )
 
 
+def _outside(text: str) -> str:
+    for start, end in (
+        (INSTRUCTIONS_BLOCK_START, INSTRUCTIONS_BLOCK_END),
+        (DIRECTIVES_BLOCK_START, DIRECTIVES_BLOCK_END),
+    ):
+        text = re.sub(re.escape(start) + ".*?" + re.escape(end), "", text, flags=re.S)
+    return text.strip()
+
+
+def _imports(text: str) -> list[str]:
+    return re.findall(r"(?m)^[ \t]*@(?:\./)?([^\s]+\.md)[ \t]*\r?$", text)
+
+
+def _validate_imports(
+    root: Path, files: dict[Path, str | None], source: Path, stack: tuple[Path, ...] = ()
+) -> None:
+    if source in stack:
+        raise ValueError(f"Circular instruction import at {source}")
+    if len(stack) > 12:
+        raise ValueError(f"Instruction import chain too deep at {source}")
+    if source not in files:
+        if not source.is_file():
+            raise ValueError(f"Missing instruction import: {source}")
+        files[source] = source.read_text(encoding="utf-8")
+    content = files[source]
+    if content is None:
+        raise ValueError(f"Missing instruction import: {source}")
+    for name in _imports(content):
+        path = source.parent / name
+        if (
+            ".." in path.parts
+            or not path.is_relative_to(root)
+            or path.is_relative_to(local_memory_dir(root))
+        ):
+            raise ValueError(f"Review external or protected import in {source}: {name}")
+        _validate_imports(root, files, safe_path(root, path), (*stack, source))
+
+
 def sync_agent_rules(
-    cwd: str, check: bool = False, *, clean_legacy: bool = False
+    cwd: str,
+    check: bool = False,
+    *,
+    clean_legacy: bool = False,
+    layout: str | None = None,
+    delivery: dict[str, str] | None = None,
+    accept_shared_content: bool = False,
+    fresh: bool = False,
+    stage: bool = False,
 ) -> dict[str, Any]:
-    """Compile agent rules and steering, preserving text outside managed blocks."""
+    """Render all outputs before writing. Configuration is always committed last."""
     root = project_root(cwd)
-    memory_dir = local_memory_dir(root)
-    changed_paths: list[str] = []
+    memory = local_memory_dir(root)
     warnings: list[str] = []
-
-    def _write_if_different(path: Path, content: str, *, preserve_newlines: bool = False) -> None:
-        newline = "" if preserve_newlines else None
-        if path.exists():
-            with path.open(encoding="utf-8", newline=newline) as handle:
-                if handle.read() == content:
-                    return
-        changed_paths.append(str(path))
-        if check:
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8", newline=newline) as handle:
-            handle.write(content)
-
-    def _remove_if_present(path: Path) -> None:
-        if not path.exists():
-            return
-        changed_paths.append(str(path))
-        if not check:
-            path.unlink()
-
-    # Generic IDE rules
-    _write_if_different(root / ".agents" / "rules" / "memory-store.md", build_agents_rule_memory())
-    _write_if_different(root / ".agents" / "rules" / "dreaming.md", build_agents_rule_dreaming())
-
-    # Cursor
-    _write_if_different(root / ".cursor" / "rules" / "memory-fabric.mdc", build_cursor_rule())
-
-    # Skills index + generated router skill (names + one line, not bodies)
-    skills_entries = _collect_skill_entries(root)
-    _write_if_different(
-        root / ".agents" / "skills" / "INDEX.md", build_skills_index(skills_entries)
-    )
-    _write_if_different(
-        root / ".agents" / "skills" / "agent-router" / "SKILL.md", build_agent_router_skill()
-    )
-
-    # Windsurf
-    _write_if_different(root / ".windsurf" / "rules" / "memory-fabric.md", build_windsurf_rule())
-
-    # Project directives (v1.1): compose every `sync: true` steering section
-    # into one document, distributed as full files per tool. With no syncable
-    # directive left, the generated files are torn down cleanly.
-    directive_sections = _collect_sync_directives(memory_dir)
-    directives_synced = [name for name, _body in directive_sections]
-    directive_targets = {
-        root / ".agents" / "rules" / "project-directives.md": build_agents_rule_directives,
-        root / ".cursor" / "rules" / "project-directives.mdc": build_cursor_directives,
-        root / ".windsurf" / "rules" / "project-directives.md": build_windsurf_directives,
-    }
-    directives_block: str | None = None
-    if directive_sections:
-        directives_block = build_project_directives_block(directive_sections)
-        for target, builder in directive_targets.items():
-            _write_if_different(target, builder(directives_block))
-    else:
-        for target in directive_targets:
-            _remove_if_present(target)
-
-    shared_files = {
-        root / "AGENTS.md": build_agents_md_instructions(),
-        root / "CLAUDE.md": build_combined_instructions(),
-        root / ".github" / "copilot-instructions.md": build_combined_instructions(),
-    }
-    invalid = False
-    for path, instructions_inner in shared_files.items():
-        old_text = path.read_bytes().decode("utf-8") if path.exists() else ""
-        if _has_invalid_managed_markers(old_text):
-            invalid = True
-            warnings.append(
-                f"{path}: invalid Memory Fabric marker pairs; repair them and re-run sync."
-            )
-            continue
-        new_text = (
-            _clean_legacy_protocol(old_text, instructions_inner) if clean_legacy else old_text
-        )
-        new_text = _splice_marker_block(
-            new_text,
-            INSTRUCTIONS_BLOCK_START,
-            INSTRUCTIONS_BLOCK_END,
-            instructions_inner,
-            separator_rule=path.name == "AGENTS.md",
-        )
-        new_text = _splice_marker_block(
-            new_text,
-            DIRECTIVES_BLOCK_START,
-            DIRECTIVES_BLOCK_END,
-            directives_block,
-            insert_before=INSTRUCTIONS_BLOCK_START,
-        )
-        _write_if_different(path, new_text, preserve_newlines=True)
-
-    if check:
-        clean = not changed_paths and not invalid
-        return {
-            "success": clean,
-            "message": (
-                "Agent files are in sync."
-                if clean
-                else "Agent files need attention. See would_change and warnings."
-            ),
-            "would_change": changed_paths,
-            "directives_synced": directives_synced,
-            "warnings": warnings,
-        }
-    return {
-        "success": not invalid,
-        "message": f"Synchronized {len(changed_paths)} file(s).",
-        "synced_files": changed_paths,
-        "directives_synced": directives_synced,
+    key = "would_change" if check else "synced_files"
+    result: dict[str, Any] = {
+        "success": False,
+        key: [],
         "warnings": warnings,
+        "directives_synced": [],
+        "message": "Agent files need attention.",
     }
+    try:
+        safe_path(root, memory / "config.toml.lock")
+        with nullcontext() if check else locked_file(memory / "config.toml"):
+            before, selected, methods, raw, updated = policy(root, layout, delivery, fresh)
+            if fresh and (root / "AGENTS.md").exists():
+                existing = safe_path(root, root / "AGENTS.md").read_text(encoding="utf-8")
+                if _outside(existing) and not delivery:
+                    before, selected, methods, raw, updated = policy(
+                        root, layout, {"gemini": "standalone"}, fresh
+                    )
+            result.update(layout=selected, delivery=methods)
+            sections = _collect_sync_directives(memory)
+            result["directives_synced"] = [name for name, _ in sections]
+            directives = build_project_directives_block(sections) if sections else None
+            original: dict[Path, bytes | None] = {}
+            expected: dict[Path, str | None] = {}
+            conflicts: list[str] = []
+            # The previous managed root is an independent witness for stale generated
+            # directives when steering edits and a layout switch happen together.
+            root_path = safe_path(root, root / "AGENTS.md")
+            original[root_path] = read(root_path)
+            previous_root = (original[root_path] or b"").decode().replace("\r\n", "\n")
+            _, marker, body = previous_root.partition(DIRECTIVES_BLOCK_START)
+            previous_block = (
+                body.partition(DIRECTIVES_BLOCK_END)[0].strip() + "\n" if marker else None
+            )
+
+            def current(path: Path) -> str:
+                if path not in original:
+                    original[path] = read(safe_path(root, path))
+                return (original[path] or b"").decode()
+
+            def standalone(
+                rel: str, content: str | None, *, retiring: bool = False, known: str | None = None
+            ) -> None:
+                path = root / rel
+                previous = current(path).replace("\r\n", "\n")
+                if (
+                    original[path] is not None
+                    and previous != content
+                    and (
+                        retiring
+                        or content is None
+                        or known is not None
+                        or (
+                            (fresh or layout or delivery)
+                            and rel.endswith((".mdc", "memory-fabric.md"))
+                        )
+                    )
+                    and previous != known
+                ):
+                    conflicts.append(f"Customized rule at {rel}. Review it before synchronizing.")
+                if previous == content and original[path] is not None:
+                    expected[path] = current(path)
+                else:
+                    expected[path] = content
+
+            standalone(".agents/rules/memory-store.md", build_agents_rule_memory())
+            standalone(".agents/rules/dreaming.md", build_agents_rule_dreaming())
+            standalone(".agents/skills/INDEX.md", build_skills_index(_collect_skill_entries(root)))
+            standalone(".agents/skills/agent-router/SKILL.md", build_agent_router_skill())
+            standalone(
+                ".agents/rules/project-directives.md",
+                build_agents_rule_directives(directives) if directives else None,
+                known=build_agents_rule_directives(previous_block) if previous_block else None,
+            )
+            custom = _outside(previous_root) not in ("", "---")
+            review = []
+            imports = []
+            for name, client in CLIENTS.items():
+                method = methods.get(name)
+                path = root / client.path
+                old = current(path)
+                if client.directives:
+                    active = method == "standalone"
+                    rule = build_cursor_rule() if name == "cursor" else build_windsurf_rule()
+                    builder = (
+                        build_cursor_directives if name == "cursor" else build_windsurf_directives
+                    )
+                    block = builder(directives) if directives else None
+                    standalone(
+                        client.path, rule if active else None, retiring=not active, known=rule
+                    )
+                    standalone(
+                        client.directives,
+                        block if active else None,
+                        retiring=not active,
+                        known=builder(previous_block)
+                        if previous_block
+                        else (None if active else block),
+                    )
+                    if not active and custom and (before != selected or original[path] is not None):
+                        review.append(name)
+                    continue
+                if not method and INSTRUCTIONS_BLOCK_START not in old:
+                    continue
+                if _has_invalid_managed_markers(old):
+                    conflicts.append(
+                        f"{path}: invalid Memory Fabric marker pairs; repair them and re-run sync."
+                    )
+                    continue
+                outside = _outside(old)
+                inner: str | None = build_combined_instructions()
+                block = directives
+                if name == "codex":
+                    inner = (
+                        build_hybrid_instructions()
+                        if selected == "hybrid"
+                        else build_agents_md_instructions()
+                    )
+                elif method == "import":
+                    imports.append(path)
+                    inner, block = "@AGENTS.md", None
+                    if "AGENTS.md" in _imports(outside):
+                        conflicts.append(
+                            f"Existing handwritten AGENTS.md import in {client.path}. Review before switching."
+                        )
+                    if custom and "AGENTS.md" not in _imports(old):
+                        review.append(name)
+                elif not method:
+                    inner, block = None, None
+                elif "AGENTS.md" in _imports(outside):
+                    conflicts.append(
+                        f"Duplicate AGENTS.md import in {client.path}. Review handwritten rules."
+                    )
+                text = (
+                    _clean_legacy_protocol(old, build_agents_md_instructions())
+                    if clean_legacy
+                    else old
+                )
+                text = _splice_marker_block(
+                    text,
+                    INSTRUCTIONS_BLOCK_START,
+                    INSTRUCTIONS_BLOCK_END,
+                    inner,
+                    separator_rule=name == "codex",
+                )
+                text = _splice_marker_block(
+                    text,
+                    DIRECTIVES_BLOCK_START,
+                    DIRECTIVES_BLOCK_END,
+                    block,
+                    insert_before=INSTRUCTIONS_BLOCK_START,
+                )
+                expected[path] = text if method or text.strip() else None
+
+            if review and not accept_shared_content:
+                conflicts.append(
+                    "Review handwritten AGENTS.md content for "
+                    + ", ".join(review)
+                    + " and rerun with --accept-shared-content."
+                )
+            if not conflicts:
+                files = expected.copy()
+                for path in imports:
+                    _validate_imports(root, files, path)
+            result["targets"] = [
+                p.relative_to(root).as_posix() for p, v in expected.items() if v is not None
+            ]
+            if updated != raw:
+                config = memory / "config.toml"
+                if current(config) != raw:
+                    raise ValueError("Configuration changed during synchronization.")
+                expected[config] = updated
+            changes = {p: v.encode() if v is not None else None for p, v in expected.items()}
+            changes = {p: v for p, v in changes.items() if original[p] != v}
+            result["changes"] = {
+                p.relative_to(root).as_posix(): "delete"
+                if v is None
+                else "create"
+                if original[p] is None
+                else "update"
+                for p, v in changes.items()
+            }
+            if check:
+                result[key] = list(map(str, changes))
+            if conflicts:
+                warnings.extend(conflicts)
+                return result
+            if check:
+                result["success"] = not changes
+                if not changes:
+                    result["message"] = "Agent files are in sync."
+                return result
+            archive = apply_changes(
+                root,
+                original,
+                changes,
+                backup=bool(changes and not fresh and (layout or delivery or review)),
+                stage=stage,
+                warnings=warnings,
+            )
+            if archive:
+                result["backup"] = archive
+            result[key] = list(map(str, changes))
+            result.update(success=not warnings, message=f"Synchronized {len(changes)} file(s).")
+    except (ValueError, OSError, RuntimeError) as exc:
+        warnings.append(str(exc))
+    return result
+
+
+def delivery_health(cwd: str, errors: list[str], warnings: list[str]) -> dict[str, Any]:
+    """Inspect actual delivery, including drift that an import would conceal."""
+    root = project_root(cwd)
+    plan = sync_agent_rules(cwd, check=True)
+    methods = plan.get("delivery", {})
+    targets = plan.get("targets", [])
+    sizes: dict[str, int] = {}
+    tokens: dict[str, int] = {}
+    health = {
+        "layout": plan.get("layout"),
+        "delivery": methods,
+        "targets": targets,
+        "effective_bytes": sizes,
+        "estimated_tokens": tokens,
+    }
+    errors.extend(plan["warnings"])
+    for rel, change in plan.get("changes", {}).items():
+        if change == "delete":
+            warnings.append(f"Unexpected legacy agent file: {rel}")
+        elif rel.startswith(".agents/skills/"):
+            warnings.append(f"Generated skill needs synchronization: {rel}")
+        elif rel in targets:
+            errors.append(f"Missing or stale instruction protocol, import or directives: {rel}")
+    if plan["warnings"]:
+        return health
+    limit = 32768
+    try:
+        config = safe_path(root, root / ".codex/config.toml")
+        if config.is_file():
+            configured = tomllib.loads(config.read_text(encoding="utf-8")).get(
+                "project_doc_max_bytes"
+            )
+            if type(configured) is int and configured >= 0:
+                limit = configured
+    except (OSError, ValueError, RuntimeError):
+        warnings.append("Unable to inspect Codex project settings. Using the default 32 KiB limit.")
+    for name, method in methods.items():
+        client = CLIENTS[name]
+        source = root / client.path
+        paths = {source}
+        if method == "native":
+            paths = {root / "AGENTS.md"}
+        elif method == "standalone" and client.directives in targets:
+            paths.add(root / str(client.directives))
+        try:
+            if method == "import" and source.exists():
+                files: dict[Path, str | None] = {}
+                _validate_imports(root, files, source)
+                paths.update(files)
+            contents = [p.read_bytes() for p in paths if p.is_file()]
+            sizes[name] = sum(map(len, contents))
+            tokens[name] = sum(estimate_tokens(data.decode()) for data in contents)
+            if name == "codex" and sizes[name] >= 0.9 * limit:
+                label = "32 KiB" if limit == 32768 else f"{limit} bytes"
+                warnings.append(
+                    f"AGENTS.md approaches the Codex project instruction limit ({label})."
+                )
+            if sizes[name] > 32768 and name != "codex":
+                warnings.append(f"Large instruction surface for {name}: {sizes[name]} bytes.")
+            if (
+                method == "standalone"
+                and source.exists()
+                and source.read_text(encoding="utf-8").count(
+                    "## Memory Fabric — Semantic Store Agent Instructions"
+                )
+                > 1
+            ):
+                warnings.append(f"Duplicate Memory Fabric instructions in {client.path}")
+        except (ValueError, OSError, RuntimeError) as exc:
+            errors.append(str(exc))
+    return health
 
 
 def _skill_oneline(path: Path) -> str:

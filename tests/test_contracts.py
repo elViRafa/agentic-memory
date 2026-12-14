@@ -28,6 +28,7 @@ from memory_fabric.storage import dream, initialize_memory_fabric, write_memory_
 # Adding a NotRequired field to a contract requires registering it here.
 EXPECTED_OPTIONAL_KEYS: dict[str, set[str]] = {
     "InitResult": {"resource_uris"},
+    "DoctorResult": {"agents"},
     "ContextBundle": {"pack_stats", "retrieval_status"},
     "BenchContextScore": {"retrieval_status"},
     "SearchResult": {"backend", "score"},

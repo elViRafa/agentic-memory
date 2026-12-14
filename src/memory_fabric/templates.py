@@ -301,6 +301,17 @@ def build_agents_md_instructions() -> str:
     )
 
 
+def build_hybrid_instructions() -> str:
+    """Root protocol for both native readers and clients that import AGENTS.md."""
+    return (
+        "# Agent Instructions — Memory Fabric\n\n"
+        + MEMORY_INSTRUCTIONS
+        + "\nAfter significant changes or bug fixes, load `.agents/rules/dreaming.md` "
+        "before Dreaming. Follow its split-tool workflow to avoid client deadlocks. "
+        "See `.agents/skills/INDEX.md` for specialized workflows.\n"
+    )
+
+
 def build_agents_md() -> str:
     """Build AGENTS.md — universal fallback for Gemini CLI, Codex, Antigravity, etc.
 

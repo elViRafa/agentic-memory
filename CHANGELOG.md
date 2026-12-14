@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-14
+
+### Added
+
+- Hybrid instruction delivery uses `AGENTS.md` as the shared source. New
+  projects use the hybrid layout, and existing projects can opt in with
+  `sync-agents --layout hybrid`.
+- Migration previews include changed paths and detect conflicts. Explicit
+  migrations support private backups, review of handwritten rules, and a
+  return to the legacy layout.
+- `doctor` reports the active layout, instruction drift, import errors,
+  and instruction size.
+
+### Changed
+
+- The pre-commit hook stages only paths changed by synchronization that
+  had no unstaged edits.
+
 ## [1.5.0] — 2026-11-28
 
 ### Added

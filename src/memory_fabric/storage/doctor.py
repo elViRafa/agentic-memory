@@ -44,6 +44,7 @@ from memory_fabric.storage._shared import (
     _path_to_store_path,
     estimate_tokens,
 )
+from memory_fabric.storage.sync_agents import delivery_health
 from memory_fabric.version import __version__
 
 
@@ -366,7 +367,11 @@ def doctor(cwd: str, check_network: bool = False) -> DoctorResult:
     _check_directive_budget(memory_dir, warnings)
     _check_steering_secrets(memory_dir, warnings)
     _check_stale_fabric_blocks(cwd, warnings)
-    _check_ignored_agent_files(cwd, warnings)
+    agents = delivery_health(cwd, errors, warnings)
+    candidates = list(agents["targets"])
+    if agents["layout"] == "hybrid":
+        candidates.append(".ai-memory/config.toml")
+    _check_ignored_agent_files(cwd, warnings, candidates)
     _check_hook_health(cwd, warnings)
     _check_cursor_session_hooks(cwd, warnings)
     _check_install_drift(cwd, warnings)
@@ -391,6 +396,7 @@ def doctor(cwd: str, check_network: bool = False) -> DoctorResult:
 
     return {
         "ok": not errors,
+        "agents": agents,
         "errors": errors,
         "warnings": warnings,
         "checked_files": checked_files,

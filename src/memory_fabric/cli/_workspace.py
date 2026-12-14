@@ -195,7 +195,19 @@ def run(args: argparse.Namespace, cwd: str, parser: argparse.ArgumentParser) -> 
         return code
 
     if args.command == "sync-agents":
-        sync_result = sync_agent_rules(cwd, check=args.check, clean_legacy=args.clean_legacy)
+        delivery = {}
+        for option in args.delivery:
+            name, _, method = option.partition("=")
+            delivery[name] = method
+        sync_result = sync_agent_rules(
+            cwd,
+            check=args.check,
+            clean_legacy=args.clean_legacy,
+            layout=args.layout,
+            delivery=delivery,
+            accept_shared_content=args.accept_shared_content,
+            stage=args.stage_generated,
+        )
         _print_result(sync_result, args.json)
         return 0 if sync_result.get("success") else 1
 

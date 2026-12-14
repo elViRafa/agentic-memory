@@ -21,6 +21,7 @@ def initialize_memory_fabric(
 ) -> InitResult:
     root = project_root(cwd)
     memory_dir = local_memory_dir(root)
+    fresh = not memory_dir.exists()
     memory_dir.mkdir(parents=True, exist_ok=True)
 
     files_created: list[str] = []
@@ -84,7 +85,7 @@ def initialize_memory_fabric(
     except Exception as exc:  # noqa: BLE001 - reported via warnings, not swallowed.
         warnings.append(f"Could not generate the initial memory indexes: {exc}")
 
-    sync = sync_agent_rules(cwd)
+    sync = sync_agent_rules(cwd, fresh=fresh)
     files_created.extend(sync["synced_files"])
     warnings.extend(sync["warnings"])
     return {
