@@ -71,7 +71,7 @@ def _file_share_cap_tokens(max_tokens: int) -> int:
         fraction = float(raw) if raw else _FILE_SHARE_CAP_DEFAULT
     except (ValueError, TypeError):
         fraction = _FILE_SHARE_CAP_DEFAULT
-    if fraction <= 0 or fraction > 1:
+    if not 0 < fraction <= 1:
         fraction = _FILE_SHARE_CAP_DEFAULT
     return max(1, int(max_tokens * fraction))
 
@@ -579,6 +579,7 @@ def read_combined_context(
         "omitted_sections": omitted,
         "token_budget": max_tokens,
         "estimated_tokens": estimated,
+        "mandatory_steering_tokens": used,
         "warnings": warnings,
     }
     priority_by_key = {

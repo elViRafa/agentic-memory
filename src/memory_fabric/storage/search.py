@@ -30,9 +30,11 @@ from memory_fabric.storage._evidence import (
     topical_match,
 )
 from memory_fabric.storage._shared import (
+    _is_direct_memory_path,
     _is_ignored_local_memory_path,
     _iter_markdown_files,
     _path_to_store_path,
+    _store_reference,
     _validate_store_path,
 )
 from memory_fabric.storage.context import _section_key
@@ -70,7 +72,7 @@ def _owning_root(path: Path, roots: list[Path]) -> Path | None:
 def _path_is_searchable(path: Path, roots: list[Path]) -> bool:
     root = _owning_root(path, roots)
     if root is None:
-        return True
+        return False
     return _is_searchable_memory_path(root, path)
 
 
@@ -274,6 +276,8 @@ class _SearchHit:
 
 def _load_search_note(path: Path) -> _SearchNote | None:
     try:
+        if not _is_direct_memory_path(path):
+            return None
         raw = path.read_text(encoding="utf-8")
         metadata, body = parse_frontmatter(raw) if raw.startswith("---\n") else ({}, raw)
     except (OSError, UnicodeDecodeError, FrontmatterError):
@@ -534,6 +538,9 @@ def _search_results(
             "snippet": snippet,
             "score": round(hit.score, 6),
         }
+        if reference := _store_reference(note.path):
+            result["cwd"] = reference["cwd"]
+            result["store_path"] = reference["store_path"]
         if note.source:
             result["section"] = f"{note.source} {result['section']}"
             result["backend"] = "python"
@@ -635,7 +642,7 @@ def _keyword_search_python(
     results: list[SearchResult] = []
     for root in roots:
         for path in _iter_markdown_files(root):
-            if not _is_searchable_memory_path(root, path):
+            if not _is_direct_memory_path(path) or not _is_searchable_memory_path(root, path):
                 continue
             try:
                 text = path.read_text(encoding="utf-8")

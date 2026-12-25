@@ -152,7 +152,7 @@ def keyword_search_tool(
     """Search all memory files by keyword and return ranked results.
 
     Uses ripgrep when available, falling back to a pure-Python search.
-    Results include both flat section files and semantic store files.
+    Granular results include cwd and store_path for read_memory_store_tool.
     Each result contains a ``backend`` field indicating the search engine
     used (``"ripgrep"`` or ``"python"``).
 
@@ -178,6 +178,9 @@ def context_for_task_tool(
     context: Context | None = None,
 ) -> ContextBundle:
     """Return steering, relevant passages, and a retrieval status for the task.
+
+    Pass a store_references value directly to read_memory_store_tool. For
+    budget_limited, retry with suggested_retry_budget as max_tokens.
 
     Use this on Turn 1 when relevant files are known and for later task recall.
     Open files help surface failures and decisions that cite them.
@@ -353,10 +356,17 @@ def read_memory_store_tool(
     store_path: str,
     max_tokens: int = 8000,
     context: Context | None = None,
+    retry_from: str | None = None,
 ) -> StoreReadResult:
-    """Read a single memory-store file by its semantic path."""
+    """Read the exact cwd and store_path from a search hit or task store_references.
+
+    On memory_store_not_found, explicitly choose a suggestion as store_path and
+    pass the original reference as retry_from in the same project.
+    """
     safe = _safe_cwd(cwd)
-    return read_memory_store(safe, store_path=store_path, max_tokens=max_tokens)
+    return read_memory_store(
+        safe, store_path=store_path, max_tokens=max_tokens, retry_from=retry_from
+    )
 
 
 @wrap_mcp_tool("list_memory_store_tool")

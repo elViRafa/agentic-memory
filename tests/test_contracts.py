@@ -29,11 +29,18 @@ from memory_fabric.storage import dream, initialize_memory_fabric, write_memory_
 EXPECTED_OPTIONAL_KEYS: dict[str, set[str]] = {
     "InitResult": {"resource_uris"},
     "DoctorResult": {"agents"},
-    "ContextBundle": {"pack_stats", "retrieval_status"},
+    "ContextBundle": {
+        "pack_stats",
+        "retrieval_status",
+        "store_references",
+        "mandatory_steering_tokens",
+        "suggested_retry_budget",
+    },
     "BenchContextScore": {"retrieval_status"},
-    "SearchResult": {"backend", "score"},
+    "SearchResult": {"backend", "score", "store_path", "cwd"},
     "StatusResult": {"capture", "snapshots", "candidates_count", "diary"},
     "EvalCheck": {"command"},
+    "EvalCategory": {"evidence_counts"},
     "DreamResult": {"evaluation"},
     "DreamConsolidation": {"warnings"},
 }

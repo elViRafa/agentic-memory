@@ -36,8 +36,11 @@ _ENVELOPE = frozenset(
 )
 
 _BY_EVENT: dict[str, frozenset[str]] = {
+    "store.read": frozenset({"read_n", "failed_read_n", "missing_read_n", "recovered_read_n"}),
     "context.pack": frozenset(
         {
+            "budget_limited_n",
+            "no_match_n",
             "token_budget",
             "estimated_tokens",
             "budget_fit",

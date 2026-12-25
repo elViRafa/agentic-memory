@@ -183,6 +183,15 @@ def _analyze_project(project_id: str, events: list[dict[str, Any]]) -> dict[str,
         failures.append(str(search_mix["detail"]))
 
     queries = _top_queries(events)
+    reads = [e for e in events if e.get("event") == "store.read"]
+    retrieval_counts = {
+        key: sum(event.get(key) == 1 for event in cohort)
+        for cohort, keys in (
+            (reads, ("read_n", "failed_read_n", "missing_read_n", "recovered_read_n")),
+            (packs, ("budget_limited_n", "no_match_n")),
+        )
+        for key in keys
+    }
 
     return {
         "project_id": project_id,
@@ -193,6 +202,7 @@ def _analyze_project(project_id: str, events: list[dict[str, Any]]) -> dict[str,
             "priority_shape": priority,
             "tool_mix": tool_mix,
             "search_mix": search_mix,
+            "retrieval_counts": retrieval_counts,
             "top_queries": queries,
         },
         "failed": bool(failures),

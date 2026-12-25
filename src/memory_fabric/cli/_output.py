@@ -36,6 +36,15 @@ def _print_result(result: Any, as_json: bool) -> None:
             print(_format_item(item))
         return
 
+    if isinstance(result, dict) and result.get("kind") == "memory" and "coverage" in result:
+        from memory_fabric.eval.reports import evaluation_summary
+
+        print(*evaluation_summary(result), sep="\n")
+        for key, value in result.items():
+            if key not in {"status", "score", "coverage", "blocking_reasons", "advisories"}:
+                print(f"{key}: {_format_value(value)}")
+        return
+
     if isinstance(result, dict):
         for key, value in result.items():
             print(f"{key}: {_format_value(value)}")
@@ -47,7 +56,10 @@ def _print_result(result: Any, as_json: bool) -> None:
 def _format_item(item: Any) -> str:
     if isinstance(item, dict):
         if {"path", "line", "snippet"}.issubset(item):
-            return f"{item['path']}:{item['line']}: {item['snippet']}"
+            line = f"{item['path']}:{item['line']}: {item['snippet']}"
+            if "store_path" in item:
+                line += f"\n  store_path: {item['store_path']}  cwd: {item['cwd']}"
+            return line
         return json.dumps(item, ensure_ascii=False)
     return str(item)
 

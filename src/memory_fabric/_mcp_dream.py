@@ -159,6 +159,7 @@ async def evaluate_memory_fabric_tool(
     save_report: bool = False,
     llm_review: bool = False,
     context: Context | None = None,
+    strict_priority_count: bool = False,
 ) -> EvalResult:
     """Evaluate the overall quality of the Memory Fabric for this project.
 
@@ -169,6 +170,7 @@ async def evaluate_memory_fabric_tool(
 
     Args:
         cwd:         Absolute path to the project root.
+        strict_priority_count: Fail at 24 or more high-priority notes.
         save_report: Persist the evaluation report as a Markdown file
                      inside `.ai-memory/` when ``True``.
         llm_review:  Append LLM-generated commentary to the report when
@@ -176,7 +178,11 @@ async def evaluate_memory_fabric_tool(
     """
     safe = _safe_cwd(cwd)
     return await evaluate_memory_fabric(
-        safe, save_report=save_report, llm_review=llm_review, context=context
+        safe,
+        save_report=save_report,
+        llm_review=llm_review,
+        context=context,
+        strict_priority_count=strict_priority_count,
     )
 
 

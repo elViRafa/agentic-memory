@@ -61,7 +61,8 @@ def _update_candidate_lifecycle(candidate_root: Path, warnings: list[str]) -> No
             if lu_dt.tzinfo is None:
                 lu_dt = lu_dt.replace(tzinfo=UTC)
             age_days = (now_dt - lu_dt).days
-            if age_days > 30 and status != "stale":
+            # Reviews and evidence verification share this field. Only stamp a blank status.
+            if age_days > 30 and not status:
                 metadata["review_status"] = "stale"
                 path.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
                 warnings.append(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from pathlib import Path
 
 from memory_fabric.contracts import (
     StoreEntry,
@@ -18,6 +19,7 @@ from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_
 from memory_fabric.locking import locked_file
 from memory_fabric.paths import local_memory_dir, memory_store_dir
 from memory_fabric.security import redact_secrets
+from memory_fabric.storage._read_recovery import MissingStoreRead, resolve_read, verify_retry
 from memory_fabric.storage._shared import (
     PRIORITY_ORDER,
     _is_ignored_local_memory_path,
@@ -322,10 +324,11 @@ def write_memory_store(
         for target in named_closes:
             if target == store_path:
                 continue
-            target_path = store_root / f"{target}.md"
-            if not target_path.is_file():
-                parts = target.split("/")
-                target_path = store_root.joinpath(*parts[:-1], f"{parts[-1]}.md")
+            try:
+                target_path = _resolve_store_file(cwd, target)
+            except (ValueError, OSError, RuntimeError):
+                warnings.append("Skipped unsafe supersedes target.")
+                continue
             target_role = "other"
             target_meta: dict = {}
             if target_path.is_file():
@@ -431,13 +434,26 @@ def read_memory_store(
     cwd: str,
     store_path: str,
     max_tokens: int = 8000,
+    *,
+    retry_from: str | None = None,
 ) -> StoreReadResult:
-    """Read a single memory-store file by its semantic path."""
-    path = _resolve_store_file(cwd, store_path)
-    warnings: list[str] = []
-    if not path.exists():
-        raise FileNotFoundError(f"Memory store file not found: {store_path}")
+    """Read exactly the requested note, optionally verifying a selected replacement."""
+    from memory_fabric.diary.instrument import record_store_read
 
+    try:
+        if retry_from is not None:
+            verify_retry(cwd, retry_from, store_path)
+        path = resolve_read(cwd, store_path)
+        result = _read_store_file(path, store_path, max_tokens)
+    except (OSError, ValueError, RuntimeError) as exc:
+        record_store_read(cwd, failed=True, missing=isinstance(exc, MissingStoreRead))
+        raise
+    record_store_read(cwd, recovered=retry_from is not None)
+    return result
+
+
+def _read_store_file(path: Path, store_path: str, max_tokens: int) -> StoreReadResult:
+    warnings: list[str] = []
     metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
     from memory_fabric.storage.close import closed_by_line, is_closed_metadata
 

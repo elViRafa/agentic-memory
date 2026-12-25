@@ -10,13 +10,20 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from memory_fabric.contracts import StoreReference
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.paths import _IGNORED_LOCAL_MEMORY_DIRS as _IGNORED_LOCAL_MEMORY_DIRS
-from memory_fabric.paths import local_memory_dir, memory_store_dir
+from memory_fabric.paths import (
+    LOCAL_MEMORY_DIR,
+    MEMORY_STORE_DIR,
+    local_memory_dir,
+    memory_store_dir,
+)
 
 FRAGMENT_MARKER = re.compile(
     r"^<!-- memory-fabric:([^\s]+)(?: \| [^\r\n]*?)? -->[ \t]*\r?$", re.MULTILINE
@@ -82,19 +89,45 @@ def _validate_store_path(store_path: str) -> list[str]:
 
     Returns a list of validated segments, or raises ValueError.
     """
-    segments = store_path.strip("/").split("/")
+    segments = store_path.split("/")
     if not segments or segments == [""]:
         raise ValueError("store_path must not be empty")
     if len(segments) > 5:
         raise ValueError("store_path must not exceed 5 levels of nesting")
     for seg in segments:
-        if not STORE_PATH_SEGMENT.match(seg):
+        if not STORE_PATH_SEGMENT.fullmatch(seg):
             raise ValueError(
                 f"Invalid store_path segment '{seg}': "
                 "must be lowercase alphanumeric, starting with a letter or digit, "
                 "using only a-z, 0-9, hyphens, and underscores"
             )
     return segments
+
+
+def _is_direct_memory_path(path: Path) -> bool:
+    """Allow a mounted .ai-memory root, but no redirects beneath that root."""
+    # On Windows resolve() can disagree with the original path during concurrent
+    # creation. Inspect each existing component without following the link.
+    try:
+        if LOCAL_MEMORY_DIR not in path.parts:
+            return path.resolve() == path
+        start = path.parts.index(LOCAL_MEMORY_DIR) + 1
+        current = Path(*path.parts[:start])
+        for part in path.parts[start:]:
+            current /= part
+            info = current.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                return False
+            if stat.S_ISLNK(info.st_mode) or (
+                os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+            ):
+                return False
+    except FileNotFoundError:
+        # A new file or directory can be created beneath the checked parent.
+        return True
+    except (OSError, RuntimeError):
+        return False
+    return True
 
 
 def _resolve_store_file(cwd: str, store_path: str) -> Path:
@@ -106,7 +139,23 @@ def _resolve_store_file(cwd: str, store_path: str) -> Path:
     target_dir = store_root
     for seg in dir_segments:
         target_dir = target_dir / seg
-    return target_dir / filename
+    path = target_dir / filename
+    if not _is_direct_memory_path(path):
+        raise ValueError("Store path crosses a filesystem link")
+    return path
+
+
+def _store_reference(path: Path) -> StoreReference | None:
+    """Build direct-read arguments from the actual file, never from frontmatter or a label."""
+    for root in path.parents:
+        if root.name == MEMORY_STORE_DIR and root.parent.name == LOCAL_MEMORY_DIR:
+            store_path = _path_to_store_path(root, path)
+            try:
+                _validate_store_path(store_path)
+            except ValueError:
+                return None
+            return {"cwd": str(root.parent.parent), "store_path": store_path}
+    return None
 
 
 def _path_to_store_path(store_root: Path, file_path: Path) -> str:

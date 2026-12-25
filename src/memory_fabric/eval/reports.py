@@ -60,12 +60,26 @@ def _report_timestamp(generated_at: str) -> str:
     return generated_at.replace(":", "").replace("+", "_").replace("-", "").replace(".", "")
 
 
+def evaluation_summary(result: EvalResult) -> list[str]:
+    """Keep the console and saved report in the same decision-first order."""
+    evidence = result["coverage"]["evidence"]
+    retrieval = result["coverage"]["retrieval"]
+    return [
+        f"status: {result['status']}",
+        *(f"blocker [{c['id']}]: {c['message']}" for c in result["blocking_reasons"]),
+        *(f"advisory [{c['id']}]: {c['message']}" for c in result["advisories"]),
+        "evidence: " + ", ".join(f"{n} {key}" for key, n in evidence.items()),
+        f"retrieval: {retrieval['status']} ({retrieval['passed']} passed, {retrieval['failed']} failed)",
+        f"score: {result['score']}",
+    ]
+
+
 def _report_markdown(result: EvalResult) -> str:
     lines = [
         "# Memory Fabric Eval Report",
         "",
         f"- Generated: {result['generated_at']}",
-        f"- Score: {result['score']} ({result['status']})",
+        *(f"- {line}" for line in evaluation_summary(result)),
         f"- Memory dir: `{result['memory_dir']}`",
         "",
         "## Categories",

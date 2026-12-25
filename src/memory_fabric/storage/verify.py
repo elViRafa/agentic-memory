@@ -74,28 +74,22 @@ def _check_path_ref(root: Path, ref: str, *, store_ref: bool) -> tuple[str | Non
     if target is None or not target.exists():
         return f"file not found: {rel_path}", None
     if line_no is not None:
-        try:
-            with target.open("r", encoding="utf-8", errors="replace") as fh:
-                line_count = sum(1 for _ in fh)
-        except OSError:
-            return None, None  # Line count is unavailable for this target.
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            line_count = sum(1 for _ in fh)
         if line_no > line_count:
             return None, f"{rel_path} has {line_count} lines, evidence cites line {line_no}"
     return None, None
 
 
 def _check_commit_ref(root: Path, commit_hash: str) -> str | None:
-    try:
-        res = subprocess.run(
-            ["git", "cat-file", "-e", commit_hash],
-            cwd=root,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=5.0,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    res = subprocess.run(
+        ["git", "cat-file", "-e", commit_hash],
+        cwd=root,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=5.0,
+        check=False,
+    )
     if res.returncode != 0:
         return f"commit not found: {commit_hash}"
     return None
@@ -121,42 +115,23 @@ def _check_repo_ref(repo: RelatedRepo, ref: str) -> tuple[str | None, str | None
     return (f"{prefix}{problem}" if problem else None, f"{prefix}{stale}" if stale else None)
 
 
-def _check_refs(
-    refs: list[Any],
-    root: Path,
-    store_root: Path,
-    key: str,
-    skipped: list[dict[str, str]],
-    related: dict[str, RelatedRepo],
-) -> tuple[list[str], list[str]]:
-    problems: list[str] = []
-    stale_lines: list[str] = []
-    for ref in refs:
-        kind, value = _classify_ref(str(ref), root, store_root)
-        if kind == "unverifiable":
-            skipped.append({"key": key, "ref": str(ref)})
-            continue
-        if kind == "repo":
-            name, separator, relative = value.partition("/")
-            repo = related.get(name.casefold())
-            if not separator or repo is None:
-                skipped.append({"key": key, "ref": str(ref)})
-                continue
-            problem, stale = _check_repo_ref(repo, relative)
-            if stale:
-                stale_lines.append(stale)
-        elif kind == "commit":
-            problem = _check_commit_ref(root, value)
-        else:
-            store_ref = kind == "store_ref"
-            problem, stale = _check_path_ref(
-                store_root if store_ref else root, value, store_ref=store_ref
-            )
-            if stale:
-                stale_lines.append(stale)
-        if problem:
-            problems.append(problem)
-    return problems, stale_lines
+def _check_ref(
+    ref: str, root: Path, store_root: Path, related: dict[str, RelatedRepo]
+) -> tuple[str | None, str | None] | None:
+    """Return (problem, stale line), or None for intentionally skipped references."""
+    kind, value = _classify_ref(ref, root, store_root)
+    if kind == "unverifiable":
+        return None
+    if kind == "repo":
+        name, separator, relative = value.partition("/")
+        repo = related.get(name.casefold())
+        if not separator or repo is None:
+            return None
+        return _check_repo_ref(repo, relative)
+    if kind == "commit":
+        return _check_commit_ref(root, value), None
+    store_ref = kind == "store_ref"
+    return _check_path_ref(store_root if store_ref else root, value, store_ref=store_ref)
 
 
 def _update_review_status(path: Path, metadata: dict[str, Any], body: str, status: str) -> bool:
@@ -184,6 +159,8 @@ def verify_evidence(
     memory_dir = memory_dir if memory_dir is not None else local_memory_dir(cwd)
     store_root = (memory_dir / "memory-store").resolve()
     checked = 0
+    coverage = dict(resolved=0, broken=0, skipped=0, untested=0)
+    unreadable_files = 0
     apply_failed = False
     broken: list[dict[str, Any]] = []
     stale_lines: list[dict[str, Any]] = []
@@ -203,12 +180,35 @@ def verify_evidence(
                 evidence = metadata.get("evidence")
                 refs = evidence if isinstance(evidence, list) else []
                 checked += bool(refs)
-                problems, advisory = _check_refs(refs, root, store_root, key, skipped, related)
+                problems: list[str] = []
+                advisory: list[str] = []
+                incomplete = False
+                for ref in refs:
+                    try:
+                        outcome = _check_ref(str(ref), root, store_root, related)
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        warnings.append(f"{key}: unable to verify reference: {exc}")
+                        coverage["untested"] += 1
+                        incomplete = True
+                        continue
+                    if outcome is None:
+                        skipped.append({"key": key, "ref": str(ref)})
+                        coverage["skipped"] += 1
+                        incomplete = True
+                        continue
+                    problem, stale = outcome
+                    if problem:
+                        problems.append(problem)
+                        coverage["broken"] += 1
+                    else:
+                        coverage["resolved"] += 1
+                    if stale:
+                        advisory.append(stale)
                 if problems:
                     broken.append({"key": key, "path": str(path), "problems": problems})
                 if advisory:
                     stale_lines.append({"key": key, "path": str(path), "problems": advisory})
-                if mark_broken:
+                if mark_broken and (problems or not incomplete):
                     status = "broken-evidence" if problems else "stale-line" if advisory else ""
                     if _update_review_status(path, metadata, body, status):
                         if status == "broken-evidence":
@@ -216,11 +216,14 @@ def verify_evidence(
                         elif not status:
                             cleared.append(key)
         except (OSError, UnicodeDecodeError, FrontmatterError) as exc:
+            unreadable_files += 1
             warnings.append(f"{path}: {exc}")
             apply_failed = apply_failed or (mark_broken and isinstance(exc, OSError))
 
     return {
         "checked_files": checked,
+        "coverage": coverage,
+        "unreadable_files": unreadable_files,
         "broken": broken,
         "stale_lines": stale_lines,
         "marked_broken": marked,

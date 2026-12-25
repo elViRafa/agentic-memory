@@ -185,12 +185,21 @@ def _file_mtimes(memory_dir: Path) -> Iterator[tuple[str, float]]:
                     if entry.name in _IGNORED_LOCAL_MEMORY_DIRS:
                         continue
                     try:
+                        if entry.is_symlink() or (
+                            os.name == "nt"
+                            and entry.stat(follow_symlinks=False).st_reparse_tag
+                            == stat.IO_REPARSE_TAG_MOUNT_POINT
+                        ):
+                            continue
                         if entry.is_dir(follow_symlinks=False):
                             if not is_store_root or entry.name != "reviews":
                                 pending.append((entry.path, prefix + entry.name))
                         elif entry.name != "consolidated_memory.md" and fnmatch(entry.name, "*.md"):
                             file_stat = entry.stat()
-                            if not stat.S_ISREG(file_stat.st_mode):
+                            # Windows DirEntry.stat may omit the link count.
+                            if not file_stat.st_nlink:
+                                file_stat = os.stat(entry.path, follow_symlinks=False)
+                            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink > 1:
                                 continue
                             if (
                                 not relative_dir

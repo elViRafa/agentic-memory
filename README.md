@@ -215,6 +215,38 @@ If `.ai-memory/` exists, reports are saved under ignored local files:
 
 If `.ai-memory/` does not exist yet, eval prints a pre-init report only and creates no files.
 
+### Reading a memory evaluation
+
+Use `status` for automation. The CLI exits 1 for `fail` and 0 for `pass` or `warn`.
+The rounded score summarizes weighted checks. A score of 100 can still fail.
+The console and saved report show the decision and its reasons before the score.
+JSON and `evaluate_memory_fabric_tool` keep the existing fields and add these fields.
+
+- `blocking_reasons` lists checks that force failure. A single broken citation,
+  failed required keyword or pack case, failed live posture check, or likely
+  secret blocks regardless of store size. Scores below 60 also block.
+- `advisories` lists other findings. Each finding uses the existing check
+  fields, including `id`, `message` and `recommendation`. A check's own
+  status describes that check. Its placement determines whether it independently blocks.
+- `coverage.evidence` counts individual references. A resolved target exists.
+  A stale line on an existing target adds an advisory. Broken targets failed
+  verification. Unsupported links and unknown repository aliases are skipped.
+  Checks that could not run, such as a Git invocation error, are untested.
+  Zero references, partial verification and stale lines never earn
+  `evidence_all_resolved`. The verifier's `checked_files` still counts files.
+- `coverage.retrieval` gives `passed` and `failed` fixture counts and a
+  `status` of `pass`, `fail` or `untested`. Missing or unusable fixtures
+  are advisory at any store size. Automatic probes do not count as fixtures.
+
+In a store of at least eight notes, a high-priority share of 50% or more
+still blocks. A count of 24 or more on its own is advisory. To make the count
+block too, use `ai-memory eval --strict-priority-count` or pass
+`strict_priority_count=true` to `evaluate_memory_fabric_tool`. For example,
+31 high-priority notes out of 149 trigger only an advisory by default.
+Strict mode changes this count rule alone. Coverage gaps and count-only
+advisories do not contribute to the score.
+
+
 ### 4. Query memory
 
 ```sh
@@ -279,7 +311,8 @@ entry, leaving everything else in the file untouched.
 | `initialize_memory_fabric_tool` | Create `.ai-memory/` scaffolding in a project |
 | `read_combined_context_tool` | Load Tier 0 directives + prioritized memory within token budget |
 | `read_section_tool` | Read a single memory section by name |
-| `keyword_search_tool` | Search memory with ripgrep or Python fallback |
+| `keyword_search_tool` | Search indexed memory with ripgrep or Python fallback |
+| `context_for_task_tool` | Pack task evidence and report read references and budget guidance |
 | `write_local_memory_tool` | Update steering sections (`framework-rules`, `ubiquitous-language`) only. Writing facts or root maps is **rejected** (store-first) — root maps are generated from `memory-store/`; use `write_memory_store_tool` |
 | `propose_memory_patch_tool` | Preview proposed memory changes without applying |
 | `dream_tool` | Run memory maintenance / consolidation (--mode light|deep) |
@@ -295,6 +328,73 @@ entry, leaving everything else in the file untouched.
 | `write_failure_memory_tool` | Record an error → fix pair; repeat occurrences of the same error accumulate onto one entry |
 
 ---
+
+### Read a search hit or task passage
+
+Granular search hits keep their `store:topic/deploy` label and include `cwd` and
+`store_path`. In task results, look up the existing section label in
+`store_references`. For example, the value at `store_references["store/topic/deploy"]`
+can go straight to `read_memory_store_tool`.
+
+```json
+{"cwd": "/work/example", "store_path": "topic/deploy"}
+```
+
+Use both fields together. With opt-in linked recall, the same semantic path can
+exist in two projects. A literal `store/` directory can also exist. Direct reads
+prefer the exact path and preserve the close notice on superseded notes.
+Display labels never redirect writes.
+
+### Choose a replacement for a missing read
+
+```sh
+ai-memory --cwd /work/example --json store read topic/deploys
+```
+
+```json
+{
+  "code": "memory_store_not_found",
+  "message": "Memory store file not found: topic/deploys",
+  "suggestions": ["topic/deploy"],
+  "retry_from": "topic/deploys"
+}
+```
+
+The CLI exits 1. Without `--json`, it prints the error and choices on stderr.
+MCP keeps `isError: true` and carries the JSON in the error text after any SDK
+prefix. Suggestions use current notes in the requested project only. Exact
+names rank ahead of similar names, with at most three choices. An unrelated
+path can have no suggestions.
+
+After choosing a replacement, use the same project and supply both paths.
+
+```sh
+ai-memory --cwd /work/example store read topic/deploy --retry-from topic/deploys
+```
+
+```json
+{"cwd": "/work/example", "store_path": "topic/deploy", "retry_from": "topic/deploys"}
+```
+
+The reader verifies that the original is still missing and that the selection is
+still a suggestion. It rejects stale selections. An ordinary successful read
+without `retry_from` remains valid and does not count as a recovery.
+
+### Retry a task with more room
+
+`ai-memory retrieve` and `context_for_task_tool` report `mandatory_steering_tokens`
+for the complete always-on text. Required steering stays intact even when it
+exceeds the request. A `budget_limited` result includes `suggested_retry_budget`.
+Repeat the same request with that value as `--max-tokens` or MCP `max_tokens`.
+The packer checks the first eligible passage against the new per-file cap and
+total budget. The estimate assumes unchanged files and settings. A `no_match`
+result has no retry recommendation.
+
+With Field Diary consent, `diary analyze` reports `signals.retrieval_counts`
+per project and in the rollup. It counts direct reads, failures, missing reads,
+verified recoveries, budget limits and genuine misses. These counters contain
+no paths or queries. A recovery counts a successful verified retry, even if a
+different process made the initial request.
 
 ## Agent instructions and compatibility
 

@@ -310,6 +310,11 @@ def build_parser(*, digest_only: bool = False) -> argparse.ArgumentParser:
 
     eval_parser = add_command("eval", help="Evaluate memory and Dreaming quality")
     eval_parser.add_argument(
+        "--strict-priority-count",
+        action="store_true",
+        help="Fail memory evaluation at 24 or more high-priority notes",
+    )
+    eval_parser.add_argument(
         "--llm-review", action="store_true", help="Add optional qualitative LLM review notes"
     )
     eval_parser.add_argument(
@@ -436,6 +441,7 @@ def build_parser(*, digest_only: bool = False) -> argparse.ArgumentParser:
 
     store_read = store_subs.add_parser("read", parents=[common], help="Read a store file")
     store_read.add_argument("store_path", help="Semantic path")
+    store_read.add_argument("--retry-from", help="Verify a suggestion for this missing reference")
 
     store_list = store_subs.add_parser("list", parents=[common], help="List store files")
     store_list.add_argument("--prefix", default="", help="Filter by path prefix")

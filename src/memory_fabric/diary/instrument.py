@@ -141,6 +141,24 @@ def _consent_level() -> str:
 _POSTURE_SLOTS = frozenset({"absent", "included", "omitted", "unknown"})
 
 
+def record_store_read(
+    cwd: str, *, failed: bool = False, missing: bool = False, recovered: bool = False
+) -> None:
+    if not is_approved(cwd):
+        return
+    record(
+        {
+            **envelope(cwd=cwd, surface="core"),
+            "event": "store.read",
+            "read_n": 1,
+            "failed_read_n": int(failed),
+            "missing_read_n": int(missing),
+            "recovered_read_n": int(recovered),
+        },
+        cwd=cwd,
+    )
+
+
 def record_context_pack(
     cwd: str,
     bundle: Mapping[str, Any],
@@ -158,11 +176,15 @@ def record_context_pack(
         "event": "context.pack",
         **stats,
     }
+    if status := bundle.get("retrieval_status"):
+        event["budget_limited_n"] = int(status == "budget_limited")
+        event["no_match_n"] = int(status == "no_match")
     if ms is not None:
         event["ms"] = round(ms, 3)
     slot = (posture_slot or "unknown").strip().lower()
     event["posture_slot"] = slot if slot in _POSTURE_SLOTS else "unknown"
-    if _consent_level() == "counts+queries" and query:
+    # Task diagnostics are counts only, even when separate query sampling is enabled.
+    if not bundle.get("retrieval_status") and _consent_level() == "counts+queries" and query:
         redacted, _count = redact_secrets(query)
         event["query"] = redacted
     record(event, cwd=cwd)
@@ -299,6 +321,11 @@ def record_journal_written(cwd: str) -> None:
 
 def _stable_error_code(exc: BaseException) -> str | None:
     """Map a known message prefix to a short code. The message body is not stored."""
+    if (
+        isinstance(exc, FileNotFoundError)
+        and getattr(exc, "code", None) == "memory_store_not_found"
+    ):
+        return "memory_store_not_found"
     message = str(exc).casefold()
     if message.startswith("cannot append"):
         return "cannot_append"
