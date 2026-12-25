@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
@@ -159,11 +158,19 @@ def keyword_search(
 
     candidate_cap = max(_CANDIDATE_CAP, max_results)
     backend = "python"
-    patterns = _rg_patterns(query, content)
-    raw: list[SearchResult] = []
+    raw: list[Path] = []
     scan_capped = False
     if shutil.which("rg"):
+        literals = _rg_literals(query, content)
+        patterns = [re.escape(term) for term in literals]
+        patterns.extend(
+            expanded for term in content if (expanded := term.translate(_PT_ACCENTS)) != term
+        )
         raw, scan_capped = _keyword_search_rg(patterns, roots, candidate_cap)
+        if scan_capped and len(patterns) > len(literals):
+            # Expansion must not crowd out the old literal candidate set.
+            preferred, _ = _keyword_search_rg(literals, roots, candidate_cap, fixed=True)
+            raw = list(dict.fromkeys(preferred + raw))[:candidate_cap]
         if raw:
             backend = "ripgrep"
     if not raw:
@@ -183,15 +190,25 @@ def keyword_search(
         backend=backend,
         token_n=len(tokens),
         content_token_n=len(content),
-        candidate_n=len({result["path"] for result in raw}),
+        candidate_n=len(set(raw)),
         phrase_hit=phrase_hit,
         scan_capped=scan_capped,
     )
     return ranked
 
 
-def _rg_patterns(query: str, content: list[str]) -> list[str]:
-    """Folded content tokens, plus the original surface form when accents differ."""
+# Only word tokens from query_tokens reach translate. Cover Portuguese NFC
+# and its decomposed marks without repeating arbitrary Unicode categories.
+_PT_ACCENTS = str.maketrans(
+    {
+        group[0]: f"[{group}]" + r"[\x{300}-\x{303}\x{308}\x{327}]?"
+        for group in ("aáàâã", "eéê", "ií", "oóôõ", "uúü", "cç")
+    }
+)
+
+
+def _rg_literals(query: str, content: list[str]) -> list[str]:
+    """Keep the folded terms and original surface forms for literal scans."""
     patterns = list(content)
     content_set = set(content)
     for raw in re.findall(r"\w+", query, flags=re.UNICODE):
@@ -550,28 +567,21 @@ def _search_results(
     return results
 
 
-def _load_candidates(results: list[SearchResult]) -> list[_SearchNote]:
-    paths = dict.fromkeys(Path(result["path"]) for result in results)
-    return [note for path in paths if (note := _load_search_note(path)) is not None]
-
-
-def _rank_search_results(
-    query: str, content_tokens: list[str], results: list[SearchResult], max_results: int
-) -> tuple[list[SearchResult], bool]:
-    hits, phrase_hit = _rank_notes(query, content_tokens, _load_candidates(results))
-    return _search_results(hits, content_tokens, max_results), phrase_hit
+def _load_candidates(paths: list[Path]) -> list[_SearchNote]:
+    return [note for path in dict.fromkeys(paths) if (note := _load_search_note(path)) is not None]
 
 
 def _keyword_search_rg(
-    patterns: list[str], roots: list[Path], max_files: int
-) -> tuple[list[SearchResult], bool]:
+    patterns: list[str], roots: list[Path], max_files: int, *, fixed: bool = False
+) -> tuple[list[Path], bool]:
     if not patterns:
         return [], False
     command = [
         "rg",
-        "--json",
+        "--no-config",
+        "--files-with-matches",
+        "--null",
         "--ignore-case",
-        "--fixed-strings",
         "--glob",
         "!**/private/**",
         "--glob",
@@ -587,6 +597,8 @@ def _keyword_search_rg(
         "--glob",
         "!**/memory-store/reviews/**",
     ]
+    if fixed:
+        command.append("--fixed-strings")
     for pattern in patterns:
         command.extend(["-e", pattern])
     command.extend(str(root) for root in roots)
@@ -605,41 +617,28 @@ def _keyword_search_rg(
     if completed.returncode not in {0, 1}:
         return [], False
 
-    results: list[SearchResult] = []
-    seen: set[str] = set()
-    for line in completed.stdout.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") != "match":
-            continue
-        data = event["data"]
-        path = Path(data["path"]["text"])
-        path_key = str(path)
-        if path_key in seen or not _path_is_searchable(path, roots):
+    results: list[Path] = []
+    # The ranker reloads each note and builds its own snippet. Avoid buffering
+    # every matching line (including potentially very large or private text).
+    seen: set[Path] = set()
+    for path_key in completed.stdout.split("\0"):
+        path = Path(path_key)
+        if not path_key or path in seen or not _path_is_searchable(path, roots):
             continue
         if len(results) == max_files:
             return results, True
-        seen.add(path_key)
-        results.append(
-            {
-                "section": _search_section_label(path),
-                "path": path_key,
-                "line": int(data["line_number"]),
-                "snippet": data["lines"]["text"].strip(),
-            }
-        )
+        seen.add(path)
+        results.append(path)
     return results, False
 
 
 def _keyword_search_python(
     content_tokens: list[str], roots: list[Path], max_files: int
-) -> tuple[list[SearchResult], bool]:
+) -> tuple[list[Path], bool]:
     needles = set(content_tokens)
     if not needles:
         return [], False
-    results: list[SearchResult] = []
+    results: list[Path] = []
     for root in roots:
         for path in _iter_markdown_files(root):
             if not _is_direct_memory_path(path) or not _is_searchable_memory_path(root, path):
@@ -652,21 +651,7 @@ def _keyword_search_python(
                 continue
             if len(results) == max_files:
                 return results, True
-            line_number = 1
-            snippet = ""
-            for number, line in enumerate(text.splitlines(), start=1):
-                if needles & set(tokenize(line)):
-                    line_number = number
-                    snippet = line.strip()
-                    break
-            results.append(
-                {
-                    "section": _search_section_label(path),
-                    "path": str(path),
-                    "line": line_number,
-                    "snippet": snippet,
-                }
-            )
+            results.append(path)
     return results, False
 
 
