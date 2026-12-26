@@ -70,6 +70,23 @@ In a 500-note experiment, 499 instances of região displaced the literal two-wor
 
 Counts-only search diagnostics keep counts, lengths, timing, backend, cap and ranking metadata. They do not save query strings, snippets or file paths. Query recording requires a separate consent level. The benchmark and scorecards disable diary recording.
 
+### Recovering named targets after overflow
+
+The fallback still ranks at most `max(200, max_results)` candidates. When the
+initial scan overflows, a multi-term query without an underscore identifier can
+reuse slots that fail the same topical test used by the ranker. A second pass
+over filenames looks for at least two distinct query terms after accent folding.
+It orders these paths by overlap, then path, and inspects at most one additional
+shortlist of the original size. Only current notes can fill those slots. Existing
+topical candidates keep their places in the pool, although BM25 scores can shift
+when the pool changes. No lexical threshold or semantic weight changes.
+
+This costs a filename traversal when spare slots exist. The shortlist bound
+does not limit directory size, ripgrep output or individual note length. Targets
+named only in the body can still be missed, as can late matches when all slots
+are topical. Keep SQLite enabled and test actual task packs separately. The task
+path scans its own candidates and does not use this keyword shortlist.
+
 ## Timing the fallback
 
 Run `python scripts/bilingual_benchmark.py` in each installed environment. The script forces index unavailability, creates disposable notes through the store API and measures complete keyword calls including process startup, fallback and ranking. Each note repeats a short English sentence 16 times. Every third note contains região, one contains the accented answer and one contains a literal distractor. Numbers below are milliseconds, median of five after one warm-up, on Windows with Python 3.14.0 and ripgrep 15.2.0. The baseline used the same environment with the search module from `57c535e`. The full test suite was also running, so treat small differences as noise. These are local observations, not latency guarantees.

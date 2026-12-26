@@ -372,3 +372,31 @@ def test_rg_identifier_and_query_syntax(tmp_path, monkeypatch):
     query = unicodedata.normalize("NFD", "(ação_pendente).*|[")
     hits = keyword_search(cwd, query)
     assert [(h["store_path"], h["backend"]) for h in hits] == [("notes/target", "ripgrep")]
+
+
+@pytest.mark.parametrize("backend", ["python", "ripgrep"])
+def test_capped_scan_recovers_named_target_without_evicting_hits(tmp_path, monkeypatch, backend):
+    from memory_fabric.storage import search
+
+    select_backend(monkeypatch, backend)
+    cwd = str(tmp_path)
+    monkeypatch.setattr(search, "_CANDIDATE_CAP", 3)
+    for key, body in [
+        ("alpha", "regiao norte"),
+        ("beta", "regiao"),
+        ("gamma", "regiao"),
+        ("late", "regiao"),
+        ("x-regiao-norte", "---\nreview_status: broken-evidence\n---\nregiao norte"),
+        ("y-regiao-norte", "---\nsuperseded_by: notes/alpha\n---\nregiao norte"),
+        ("z-regiao-norte", "regiao norte"),
+    ]:
+        write_memory_store(cwd, "notes/" + key, body)
+    scan = search._keyword_search_rg
+
+    def ordered(patterns, roots, cap, *, fixed=False):
+        paths, _ = scan(patterns, roots, 20, fixed=fixed)
+        return sorted(paths)[:cap], len(paths) > cap
+
+    monkeypatch.setattr(search, "_keyword_search_rg", ordered)
+    hits = keyword_search(cwd, "região norte", max_results=2)
+    assert {h["store_path"] for h in hits} == {"notes/alpha", "notes/z-regiao-norte"}

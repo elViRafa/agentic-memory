@@ -22,6 +22,7 @@ from memory_fabric.security import redact_secrets
 from memory_fabric.storage._read_recovery import MissingStoreRead, resolve_read, verify_retry
 from memory_fabric.storage._shared import (
     PRIORITY_ORDER,
+    _has_broken_evidence,
     _is_ignored_local_memory_path,
     _path_to_store_path,
     _resolve_store_file,
@@ -158,8 +159,8 @@ def write_memory_store(
             else:
                 previous_metadata = dict(metadata)
                 if mode == "replace":
-                    # `review_status` is derived state (stamped by verify/dream);
-                    # a full rewrite starts clean unless the caller re-supplies it.
+                    # Reset derived state. Guard previously broken citations below,
+                    # after merging all incoming metadata.
                     metadata.pop("review_status", None)
 
         if needs_fresh_metadata:
@@ -249,6 +250,16 @@ def write_memory_store(
             metadata.pop("review_status", None)
         if evidence is not None:
             metadata["evidence"] = evidence
+        # Rewriting prose or tags cannot establish that citations now resolve.
+        # Keep the verifier's exclusion until a complete check or explicit removal.
+        if (
+            previous_metadata
+            and _has_broken_evidence(previous_metadata)
+            and previous_metadata.get("evidence")
+            and metadata.get("evidence") != []
+        ):
+            metadata["review_status"] = "broken-evidence"
+            warnings.append("Evidence remains excluded pending verification.")
         # Honour supersedes: in content frontmatter when the caller embedded it.
         raw = metadata.pop("supersedes", None)
         if supersedes is None and raw is not None:

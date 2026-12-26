@@ -23,6 +23,7 @@ from memory_fabric.storage._candidate import _diff_memory_roots as _diff_memory_
 from memory_fabric.storage._candidate import _is_view_only_delta as _is_view_only_delta
 from memory_fabric.storage._shared import (
     PRIORITY_ORDER,
+    _has_broken_evidence,
     _index_group_key,
     _is_ignored_local_memory_path,
     _is_steering_file,
@@ -172,7 +173,7 @@ def _compile_consolidated_memory(memory_dir: Path) -> str:
 
     for path in sorted(local_files + store_files, key=sort_key):
         section_name, metadata, body, read_warning = _read_memory_path(path)
-        if read_warning:
+        if read_warning or _has_broken_evidence(metadata):
             continue
         full_text = dump_frontmatter(metadata, body)
         if _is_store_path(memory_dir, path):
@@ -228,6 +229,9 @@ def _regenerate_index_root(
                     f"Skipped {path.relative_to(memory_dir)} during index regeneration: {exc}"
                 )
             continue
+        if _has_broken_evidence(metadata):
+            metadata = {**metadata, "summary": "Review required (broken-evidence)."}
+            body = ""
         section = metadata.get("section", path.stem)
         priority = metadata.get("priority", "medium")
         summary = str(metadata.get("summary", "")).replace("|", "\\|")
@@ -277,6 +281,9 @@ def _regenerate_index_root(
                     )
                 continue
             checked_files.append(str(sf))
+            if _has_broken_evidence(sf_meta):
+                sf_meta = {"priority": "low", "summary": "Review required (broken-evidence)."}
+                sf_body = ""
             sp = _path_to_store_path(store_root, sf)
             group = _index_group_key(sp)
             if group is None:

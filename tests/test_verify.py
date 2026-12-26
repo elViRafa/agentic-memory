@@ -290,7 +290,9 @@ class VerifyEvidenceTests(unittest.TestCase):
             verify_evidence(temp)
 
             # Rewrite without evidence at all — marker must not stick around.
-            write_memory_store(temp, "schemas/dropped", "no more citations", mode="replace")
+            write_memory_store(
+                temp, "schemas/dropped", "no more citations", mode="replace", evidence=[]
+            )
             store_file = Path(temp) / ".ai-memory" / "memory-store" / "schemas" / "dropped.md"
             metadata, _ = parse_frontmatter(store_file.read_text(encoding="utf-8"))
             self.assertNotIn("review_status", metadata)

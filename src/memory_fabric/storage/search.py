@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import os
@@ -176,7 +177,10 @@ def keyword_search(
     if not raw:
         raw, scan_capped = _keyword_search_python(content, roots, candidate_cap)
 
-    hits, phrase_hit = _rank_notes(query, content, _load_candidates(raw))
+    notes = _load_candidates(raw)
+    if scan_capped:
+        _recover_named_candidates(notes, content, roots)
+    hits, phrase_hit = _rank_notes(query, content, notes)
     related_phrase = _include_related_hits(repos, query, content, hits)
     phrase_hit = phrase_hit or related_phrase
     ranked = _search_results(hits, content, max_results)
@@ -569,6 +573,46 @@ def _search_results(
 
 def _load_candidates(paths: list[Path]) -> list[_SearchNote]:
     return [note for path in dict.fromkeys(paths) if (note := _load_search_note(path)) is not None]
+
+
+def _recover_named_candidates(
+    notes: list[_SearchNote], terms: list[str], roots: list[Path]
+) -> None:
+    """Reuse only slots that cannot pass the ranker's topical gate.
+
+    Bound additional body loads by the original candidate count. Filename
+    overlap selects candidates, never their final rank or lifecycle state.
+    """
+    exact = identifiers(terms)
+    if len(terms) < 2 or exact:
+        return
+    spare = [
+        i
+        for i, note in enumerate(notes)
+        if not topical_match(terms, exact, set(_rank_tokens(note.rank_text)), note.path.stem)
+    ]
+    if not spare:
+        return
+
+    known = {note.path for note in notes}
+    needles = set(terms)
+    named = (
+        (-coverage, path)
+        for root in roots
+        for path in root.rglob("*.md")
+        if (coverage := len(needles.intersection(tokenize(path.stem)))) >= 2
+        and path not in known
+        and _is_searchable_memory_path(root, path)
+        and path.is_file()
+    )
+    # Stream names instead of sorting and stat-ing the entire tree again.
+    # Break equal-coverage ties by path, independent of traversal order.
+    for _, path in heapq.nsmallest(len(notes), named):
+        note = _load_search_note(path)
+        if note is not None and note.state == "current":
+            notes[spare.pop()] = note
+            if not spare:
+                break
 
 
 def _keyword_search_rg(

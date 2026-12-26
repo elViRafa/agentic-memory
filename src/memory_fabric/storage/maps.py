@@ -25,6 +25,7 @@ from memory_fabric.storage._shared import (
     CURRENT_SCHEMA_VERSION,
     PRIORITY_ORDER,
     STEERING_SECTIONS,
+    _has_broken_evidence,
     _iter_markdown_files,
     _path_to_store_path,
     estimate_tokens,
@@ -74,6 +75,13 @@ def _category_entries(
             if warnings is not None:
                 warnings.append(f"Excluded {path.relative_to(store_root)} from its map: {exc}")
             continue
+        # Keep a navigable entry without turning a rejected claim into guidance.
+        if _has_broken_evidence(metadata):
+            metadata = {
+                **metadata,
+                "title": "Broken evidence",
+                "summary": "Review required (broken-evidence).",
+            }
         superseded = str(metadata.get("superseded_by") or "").strip()
         entries.append(
             {

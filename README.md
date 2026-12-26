@@ -662,6 +662,20 @@ that needs a human, so it's safe to run on a whole conflicted merge.
 **Self-verifying citations.** Use `ai-memory verify --apply` to stamp or clear
 `broken-evidence` and `stale-line` review markers based on the current citations.
 
+Evaluation and `verify --check` report findings without changing eligibility.
+A replacement that omits `evidence` inherits the citations. If they were marked
+broken, editing the note or changing the citations keeps it excluded until
+a complete applied check clears the marker. Use an explicit `evidence: []`
+only when intentionally withdrawing all citations. Withdrawal does not verify a claim.
+Direct reads remain available for inspection. A closure line in the returned text
+is for display and does not establish review state.
+
+After changing verification state, preview Dream and review the regenerated
+maps and indexes before applying them. Older generated summaries can remain
+visible until rebuilt. Newly generated views retain navigation to marked notes
+without copying their claims. Check every delivered passage, including secondary
+results, against outstanding verification findings before using it as guidance.
+
 ---
 
 ## Global Memory

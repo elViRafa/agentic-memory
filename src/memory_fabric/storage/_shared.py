@@ -177,6 +177,11 @@ def _path_to_store_path(store_root: Path, file_path: Path) -> str:
 _COMMITS_STORE_PREFIX = "episodic/commits/"
 
 
+def _has_broken_evidence(metadata: dict[str, Any]) -> bool:
+    """Use only a structured marker, never a copied direct-read banner."""
+    return str(metadata.get("review_status") or "").strip().lower() == "broken-evidence"
+
+
 def _index_group_key(store_path: str) -> str | None:
     """The label a store path is listed under in `memory-store/index.md`, when it
     is grouped rather than listed on its own. Returns None for ordinary files.

@@ -29,6 +29,7 @@ from memory_fabric.storage._context_sources import _warn_steering_budget as _war
 from memory_fabric.storage._evidence import note_rank_text
 from memory_fabric.storage._shared import (
     FRAGMENT_MARKER,
+    _has_broken_evidence,
     _is_ignored_local_memory_path,
     _path_to_store_path,
     _read_memory_path,
@@ -180,7 +181,9 @@ def _try_consolidated_cache(
                 continue
             body = raw.lstrip("\n")
             metadata, body = parse_frontmatter(body) if body.startswith("---\n") else ({}, body)
-            if key == "local/reviews" and metadata.get("generated"):
+            if _has_broken_evidence(metadata) or (
+                key == "local/reviews" and metadata.get("generated")
+            ):
                 continue
             fragments.append(_format_fragment(key, body, metadata))
             included.append(key)
@@ -450,7 +453,7 @@ def _pack_sections(
         metadata = item.get("metadata") or {}
         score = float(item.get("score") or 0)
         successor = str(metadata.get("superseded_by") or "").strip()
-        if score <= 0 and (query_present or successor):
+        if _has_broken_evidence(metadata) or (score <= 0 and (query_present or successor)):
             # Closed facts stay out of the body but leave a one-line pointer.
             if successor and packable > 0:
                 line = f"`{key}` closed by `{successor}`"
