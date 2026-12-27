@@ -11,9 +11,10 @@ from memory_fabric.paths import memory_store_dir
 from memory_fabric.storage._evidence import evidence_state
 from memory_fabric.storage._shared import (
     _is_direct_memory_path,
-    _is_searchable_memory_path,
     _path_to_store_path,
     _resolve_store_file,
+    _retrieval_status,
+    _searchable_paths,
     _validate_store_path,
 )
 
@@ -52,8 +53,8 @@ def _suggestions(root: Path, wanted: str) -> list[str]:
     ranked = []
     if not root.is_dir() or not _is_direct_memory_path(root):
         return []
-    for path in root.rglob("*.md"):
-        if not _is_searchable_memory_path(root.parent, path):
+    for path in _searchable_paths(root.parent):
+        if not path.is_relative_to(root):
             continue
         candidate = _path_to_store_path(root, path)
         try:
@@ -66,7 +67,7 @@ def _suggestions(root: Path, wanted: str) -> list[str]:
             continue
         state = evidence_state(
             f"store/{candidate}",
-            str(meta.get("review_status") or ""),
+            _retrieval_status(meta),
             str(meta.get("superseded_by") or ""),
             str(meta.get("role") or ""),
         )

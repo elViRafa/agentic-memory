@@ -17,6 +17,7 @@ from memory_fabric.locking import locked_file
 from memory_fabric.paths import local_memory_dir, memory_store_dir
 from memory_fabric.security import redact_secrets
 from memory_fabric.storage._shared import (
+    _has_broken_evidence,
     _is_ignored_local_memory_path,
     _iter_markdown_files,
     _path_to_store_path,
@@ -27,6 +28,7 @@ from memory_fabric.storage.close import (
     body_claims_superseded_without_field,
     close_store_file,
     extract_named_store_paths,
+    is_closed_metadata,
 )
 from memory_fabric.storage.store import write_memory_store
 from memory_fabric.templates import now_iso
@@ -354,10 +356,27 @@ def queue_prose_superseded_reviews(cwd: str, *, max_new: int = 20) -> list[str]:
     return _queue_records(cwd, _prose_proposals(cwd), max_new)
 
 
+def _check_destination(destination: Path) -> None:
+    existing, _ = parse_frontmatter(destination.read_text(encoding="utf-8"))
+    if _has_broken_evidence(existing):
+        raise ValueError("Repair and verify the broken destination before promotion.")
+    if is_closed_metadata(existing) or str(
+        existing.get("review_status") or ""
+    ).strip().lower() not in {"", "current", "stale-line"}:
+        raise ValueError("Choose a destination without closed or conflicting review state.")
+
+
 def _promote(
     cwd: str, store_path: str, target_store_path: str, source: Path, record: _Review
 ) -> ReviewActionResult:
     metadata = record["metadata"]
+    if _has_broken_evidence(metadata):
+        raise ValueError("Repair and verify broken evidence before promoting a review.")
+    if (
+        is_closed_metadata(metadata)
+        or str(metadata.get("review_status") or "").strip().lower() in _SETTLED_STATUSES
+    ):
+        raise ValueError("Cannot promote a closed or settled review.")
     candidate = str(metadata.get("close_candidate") or "").strip()
     successor = str(metadata.get("close_successor") or "").strip()
     # A prose proposal with no named successor uses the promoter's target.
@@ -371,6 +390,7 @@ def _promote(
             _eligible_source(candidate) and _eligible_source(successor)
         ):
             raise ValueError("A close needs two distinct memory store paths.")
+        _check_destination(_resolve_store_file(cwd, successor))
         closed = close_store_file(
             memory_store_dir(cwd),
             candidate,
@@ -389,6 +409,14 @@ def _promote(
             raise ValueError(
                 "A target memory store path is required for non-contradiction reviews."
             )
+        destination = _resolve_store_file(cwd, target_store_path)
+        if destination.is_file():
+            _check_destination(destination)
+        citations = metadata.get("evidence", [])
+        if not isinstance(citations, list) or any(
+            not isinstance(ref, str) or not ref.strip() for ref in citations
+        ):
+            raise ValueError("Repair malformed evidence before promotion.")
         tags = metadata.get("tags")
         safe_tags = (
             [str(tag) for tag in tags if str(tag).lower() not in _PENDING_TAGS]
@@ -405,11 +433,13 @@ def _promote(
             content=provenance + record["body"],
             title=str(metadata.get("title") or target_store_path.rsplit("/", 1)[-1]),
             tags=[*safe_tags, "promoted"],
+            evidence=citations or None,
             priority=str(metadata.get("priority") or "medium"),
         )
-        destination = _resolve_store_file(cwd, target_store_path)
         with locked_file(destination):
             dest_meta, dest_body = parse_frontmatter(destination.read_text(encoding="utf-8"))
+            if _has_broken_evidence(dest_meta):
+                raise ValueError("Destination now has broken evidence.")
             dest_meta.update(promoted_from=store_path, review_status="current")
             destination.write_text(dump_frontmatter(dest_meta, dest_body), encoding="utf-8")
         result_path = write_result["path"]
@@ -429,6 +459,8 @@ def _drop(store_path: str, path: Path, record: _Review) -> ReviewActionResult:
     metadata = record["metadata"]
     tags = metadata.get("tags")
     tag_list = [str(tag) for tag in tags] if isinstance(tags, list) else []
+    if _has_broken_evidence(metadata):
+        metadata["evidence_status"] = "broken-evidence"
     metadata.update(
         review_status="dropped",
         tags=[tag for tag in tag_list if tag.lower() not in {"needs-review", "dropped"}]

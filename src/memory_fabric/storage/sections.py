@@ -11,8 +11,11 @@ from memory_fabric.paths import local_memory_dir
 from memory_fabric.security import redact_secrets
 from memory_fabric.storage._shared import (
     STEERING_SECTIONS,
+    _has_broken_evidence,
+    _is_direct_memory_path,
     _is_steering_file,
     _jaccard_similar,
+    _preserve_exclusion,
     _section_path,
     estimate_tokens,
 )
@@ -51,7 +54,7 @@ def flat_write_rejection(cwd: str, section: str, content: str) -> str | None:
     if section in STEERING_SECTIONS or _content_declares_steering(content):
         return None
     existing = _section_path(cwd, section)
-    if existing.exists() and _is_steering_file(existing):
+    if _is_direct_memory_path(existing) and existing.exists() and _is_steering_file(existing):
         return None
     return (
         f"Writing the flat section `{section}` is no longer supported (store-first "
@@ -65,6 +68,8 @@ def flat_write_rejection(cwd: str, section: str, content: str) -> str | None:
 
 def read_section(cwd: str, section: str, max_tokens: int = 8000) -> MemorySection:
     path = _section_path(cwd, section)
+    if not _is_direct_memory_path(path):
+        raise ValueError("Section path crosses a filesystem link")
     warnings: list[str] = []
     if not path.exists():
         raise FileNotFoundError(f"Memory section not found: {section}")
@@ -109,6 +114,8 @@ def write_local_memory(
 
     path = _section_path(cwd, section)
 
+    if not _is_direct_memory_path(path):
+        raise ValueError("Section path crosses a filesystem link")
     with locked_file(path):
         recovery_warning: str | None = None
         if path.exists():
@@ -129,8 +136,10 @@ def write_local_memory(
         else:
             metadata, body = parse_frontmatter(build_empty_section(section))
 
+        previous_metadata = dict(metadata)
         # Check if the input content starts with frontmatter, and extract it
         input_body = content
+        input_meta: dict = {}
         if content.lstrip().startswith("---"):
             try:
                 input_meta, parsed_body = parse_frontmatter(content)
@@ -160,9 +169,16 @@ def write_local_memory(
         metadata["section"] = section
         metadata["last_updated"] = now_iso()
         # Body rewrite clears sticky stale so fresh steering packs in full again.
-        if str(metadata.get("review_status") or "").strip().lower() == "stale":
+        if (
+            (mode == "replace" or redacted.strip())
+            and not _has_broken_evidence(previous_metadata)
+            and str(metadata.get("review_status") or "").strip().lower() == "stale"
+        ):
             metadata.pop("review_status", None)
 
+        _preserve_exclusion(
+            previous_metadata, metadata, warnings, withdrawn=input_meta.get("evidence") == []
+        )
         changed = True
         if mode == "replace":
             new_body = redacted.strip() + "\n"
@@ -213,6 +229,11 @@ def write_local_memory(
                 new_body = ""
                 changed = False
 
+        if not changed and input_meta:
+            changed = {
+                **metadata,
+                "last_updated": previous_metadata.get("last_updated"),
+            } != previous_metadata
         if changed:
             path.write_text(dump_frontmatter(metadata, new_body), encoding="utf-8")
 

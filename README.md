@@ -390,11 +390,65 @@ The packer checks the first eligible passage against the new per-file cap and
 total budget. The estimate assumes unchanged files and settings. A `no_match`
 result has no retry recommendation.
 
+`matched` means at least one current passage fit. The first eligible passage
+can be a different note from the one needed, or a historical lead when no
+current candidate qualified. Check the canonical reference, the text of the
+excerpt and any supplementary passages. A larger budget can fit another
+ranked source. It cannot retrieve a source that did not qualify.
+
 With Field Diary consent, `diary analyze` reports `signals.retrieval_counts`
 per project and in the rollup. It counts direct reads, failures, missing reads,
 verified recoveries, budget limits and genuine misses. These counters contain
 no paths or queries. A recovery counts a successful verified retry, even if a
 different process made the initial request.
+
+### Verification and review ownership
+
+Read-only evaluation reports citation failures without changing eligibility.
+Applied verification still uses `review_status: broken-evidence` on unreviewed
+notes. When an owner review already occupies that field, verification records
+`evidence_status: broken-evidence` separately. Either marker excludes guidance.
+Direct reads remain available for inspection. Promotion carries citations
+and rejects marked sources and retired or conflicting destinations. A closure
+timestamp without a successor yields a historical pointer.
+
+Resolve the citations and run `ai-memory verify --apply` to clear an exclusion.
+Missing, malformed and skipped checks cannot establish recovery. An explicit
+`evidence: []` in frontmatter withdraws citations and does not validate a claim.
+Applied verification marks affected existing generated views
+`evidence_pending_rebuild: true` and retries incomplete invalidation on later
+applied checks. An affected map can temporarily hide unrelated entries. If the
+map also has manual edits, Dream leaves it withheld and warns. Review the edits
+against the source notes, preserve approved additions in separate store entries
+and reconcile the map before rebuilding. Never copy the old map into guidance.
+Verification cannot retroactively identify obsolete claims copied into prose.
+Generated maps keep navigation labels for stale historical leads. Task packs
+can include those labeled leads alongside current results.
+
+### Upgrade and rollback
+
+Use one build for every reader and writer of a shared store. Old readers can
+ignore exclusions. Old writers can erase owner decisions or republish claims.
+Check executable paths and installed code as well as versions, since multiple
+development builds may report the same version.
+
+1. Pause clients, scheduled jobs and hooks. Save a complete restorable baseline
+   of the store, source revision, configuration and installations.
+2. Upgrade CLI, MCP servers and library consumers together. Restart long-lived
+   processes. Rebuild the derived index with the new build. From the project
+   root, with clients stopped, run
+   `python -c "from memory_fabric.storage.index import delete_index; delete_index('.')"`.
+   The next indexed request repopulates it.
+3. Inspect `ai-memory verify`, then apply reviewed findings. Resolve unreadable
+   paths and retry any interrupted run. Preview Dream before applying it.
+   Inspect generated maps and both startup modes, then recheck known queries,
+   exclusions and owner decisions before reopening access.
+4. If any older writer runs, pause again and compare owner state with the
+   baseline. A rebuild cannot recover a lost decision. To downgrade, reconcile
+   intervening work and restore a complete compatible baseline, including
+   removal of later additions. A Dream rollback overlays snapshot files and
+   can leave newer files in place. Recheck evidence and keep unsafe readers
+   offline until the restored data passes review.
 
 ## Agent instructions and compatibility
 

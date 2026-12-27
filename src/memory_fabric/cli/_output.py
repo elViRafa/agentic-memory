@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from memory_fabric.contracts import MigrateResult
+    from memory_fabric.contracts import EvalResult, MigrateResult
 
 
 def _print_migrate_plan(result: MigrateResult) -> None:
@@ -39,7 +39,7 @@ def _print_result(result: Any, as_json: bool) -> None:
     if isinstance(result, dict) and result.get("kind") == "memory" and "coverage" in result:
         from memory_fabric.eval.reports import evaluation_summary
 
-        print(*evaluation_summary(result), sep="\n")
+        print(*evaluation_summary(cast("EvalResult", result)), sep="\n")
         for key, value in result.items():
             if key not in {"status", "score", "coverage", "blocking_reasons", "advisories"}:
                 print(f"{key}: {_format_value(value)}")

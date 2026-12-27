@@ -1982,7 +1982,7 @@ class MemoryStoreTests(unittest.TestCase):
             self.assertEqual(metadata.get("priority"), "medium")
 
     def test_store_replace_clears_derived_review_status(self) -> None:
-        """P-14 (write side): replace drops derived state like review_status."""
+        """A replacement clears age state. Only an explicit withdrawal drops an exclusion."""
         with tempfile.TemporaryDirectory() as temp:
             initialize_memory_fabric(temp)
             result = write_memory_store(temp, "schemas/rewrite-me", "Old content.")
@@ -1994,6 +1994,9 @@ class MemoryStoreTests(unittest.TestCase):
             path.write_text(dump_frontmatter(metadata, body), encoding="utf-8")
 
             write_memory_store(temp, "schemas/rewrite-me", "New content.", mode="replace")
+            metadata, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+            self.assertEqual(metadata.get("review_status"), "broken-evidence")
+            write_memory_store(temp, "schemas/rewrite-me", "New content.", evidence=[])
             metadata, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
             self.assertNotIn("review_status", metadata)
 

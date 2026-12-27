@@ -21,11 +21,15 @@ from typing import Any
 
 from memory_fabric.contracts import MapsRegenResult
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
+from memory_fabric.storage._evidence import historical_lead
 from memory_fabric.storage._shared import (
     CURRENT_SCHEMA_VERSION,
     PRIORITY_ORDER,
     STEERING_SECTIONS,
     _has_broken_evidence,
+    _is_direct_memory_path,
+    _is_ignored_local_memory_path,
+    _is_steering_file,
     _iter_markdown_files,
     _path_to_store_path,
     estimate_tokens,
@@ -65,7 +69,11 @@ def _category_entries(
         return []
     entries: list[dict[str, Any]] = []
     for path in _iter_markdown_files(category_root):
-        if path.name == "index.md":
+        if (
+            path.name == "index.md"
+            or not _is_direct_memory_path(path)
+            or _is_ignored_local_memory_path(store_root.parent, path)
+        ):
             continue
         try:
             metadata, _body = parse_frontmatter(path.read_text(encoding="utf-8"))
@@ -75,6 +83,7 @@ def _category_entries(
             if warnings is not None:
                 warnings.append(f"Excluded {path.relative_to(store_root)} from its map: {exc}")
             continue
+        store_path = _path_to_store_path(store_root, path)
         # Keep a navigable entry without turning a rejected claim into guidance.
         if _has_broken_evidence(metadata):
             metadata = {
@@ -82,10 +91,18 @@ def _category_entries(
                 "title": "Broken evidence",
                 "summary": "Review required (broken-evidence).",
             }
+        elif metadata.get("closed_at") and not metadata.get("superseded_by"):
+            metadata = {**metadata, "title": "Closed", "summary": "No successor recorded."}
+        elif historical_lead(f"store/{store_path}", metadata):
+            metadata = {
+                **metadata,
+                "title": "Historical lead (stale)",
+                "summary": "Verify before applying.",
+            }
         superseded = str(metadata.get("superseded_by") or "").strip()
         entries.append(
             {
-                "store_path": _path_to_store_path(store_root, path),
+                "store_path": store_path,
                 "title": str(metadata.get("title") or path.stem.replace("-", " ").title()),
                 "summary": str(metadata.get("summary") or ""),
                 "priority": str(metadata.get("priority") or "medium"),
@@ -183,6 +200,8 @@ def _fold_into_store(store_root: Path, category: str, section_name: str, body: s
 
     block = f"## Folded from `{section_name}.md` on {now_iso()}\n\n{body.strip()}\n"
 
+    if not _is_direct_memory_path(target):
+        raise ValueError("Refused linked destination for map edits.")
     if target.exists():
         try:
             metadata, existing = parse_frontmatter(target.read_text(encoding="utf-8"))
@@ -230,6 +249,9 @@ def _generate_category_map(
     second read; None means "read it here".
     """
     map_path = memory_root / f"{category}.md"
+    if not _is_direct_memory_path(map_path):
+        warnings.append(f"Refused linked map {map_path.name}.")
+        return None
     if old_meta is None:
         old_meta = {}
         if map_path.exists():
@@ -250,6 +272,7 @@ def _generate_category_map(
     # a leading/trailing newline, which must not count as a change.
     unchanged = (
         bool(old_meta.get("generated"))
+        and not old_meta.get("evidence_pending_rebuild")
         and str(old_meta.get("store_fingerprint") or "") == fingerprint
         and str(old_meta.get("body_hash") or "") == _body_hash(body)
     )
@@ -286,12 +309,19 @@ def regenerate_category_map(memory_root: Path, category: str) -> str | None:
     map_path = memory_root / f"{category}.md"
     old_meta: dict[str, Any] = {}
     old_body = ""
+    if not _is_direct_memory_path(map_path):
+        return None
     if map_path.exists():
         try:
             old_meta, old_body = parse_frontmatter(map_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, FrontmatterError):
             return None
-        if not old_meta.get("generated") and not _is_starter_placeholder(category, old_body):
+        if _is_steering_file(map_path):
+            return None
+        if not _is_starter_placeholder(category, old_body) and (
+            not old_meta.get("generated") or old_meta.get("body_hash") != _body_hash(old_body)
+        ):
+            # Only Dream may reconcile hand edits. Init starters have no body hash.
             return None
     warnings: list[str] = []
     return _generate_category_map(
@@ -321,7 +351,7 @@ def regenerate_maps(memory_root: Path) -> MapsRegenResult:
     # category is still empty: a hand edit on such a map must be folded into
     # the store (creating the category) rather than sit invisible to Dreaming.
     for path in memory_root.glob("*.md"):
-        if path.name == "index.md":
+        if path.name == "index.md" or not _is_direct_memory_path(path):
             continue
         try:
             file_meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
@@ -341,11 +371,17 @@ def regenerate_maps(memory_root: Path) -> MapsRegenResult:
         map_path = memory_root / f"{category}.md"
         old_meta: dict[str, Any] = {}
         old_body = ""
+        if not _is_direct_memory_path(map_path):
+            warnings.append(f"Refused linked map {map_path.name}.")
+            continue
         if map_path.exists():
             try:
                 old_meta, old_body = parse_frontmatter(map_path.read_text(encoding="utf-8"))
             except Exception as exc:  # noqa: BLE001 - reported via warnings, not swallowed.
                 warnings.append(f"Could not parse existing map {map_path.name}: {exc}")
+
+        if map_path.exists() and _is_steering_file(map_path):
+            continue
 
         # Fold hand-written content into the store before overwriting: either a
         # legacy (pre-store-first) map, or a generated map whose body was edited
@@ -356,6 +392,13 @@ def regenerate_maps(memory_root: Path) -> MapsRegenResult:
                 recorded_hash != _body_hash(old_body)
             )
             if hand_written and not _is_starter_placeholder(category, old_body):
+                if _has_broken_evidence(old_meta):
+                    # Folding copies the entire body, including invalidated summaries.
+                    warnings.append(
+                        f"Withheld edited {map_path.name}. Preserve the edits separately "
+                        "and reconcile the invalidated map before rebuilding."
+                    )
+                    continue
                 folded = _fold_into_store(store_root, category, map_path.stem, old_body)
                 if folded:
                     legacy_folded.append(folded)

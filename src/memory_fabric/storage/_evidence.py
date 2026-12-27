@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
+from memory_fabric.storage._shared import _CLOSED_WITHOUT_SUCCESSOR
 from memory_fabric.storage.close import role_for_section_key
 from memory_fabric.storage.ranking import review_status_penalty, tokenize
 
@@ -176,7 +177,7 @@ def topical_match(terms: list[str], exact: set[str], words: set[str], stem: str)
 
 
 def evidence_state(key: str, review_status: str, successor: str, role: str) -> EvidenceState:
-    if successor.strip():
+    if successor.strip() or review_status == _CLOSED_WITHOUT_SUCCESSOR:
         return "closed"
     status = review_status.strip().lower()
     if status == "broken-evidence":
@@ -186,6 +187,19 @@ def evidence_state(key: str, review_status: str, successor: str, role: str) -> E
     ):
         return "historical"
     return "current"
+
+
+def historical_lead(key: str, metadata: dict[str, Any]) -> bool:
+    """Apply the same standing-role exceptions to generated views and startup."""
+    return (
+        evidence_state(
+            key,
+            str(metadata.get("review_status") or ""),
+            str(metadata.get("superseded_by") or ""),
+            str(metadata.get("role") or ""),
+        )
+        == "historical"
+    )
 
 
 def current_successor(target: str, lifecycle: dict[str, tuple[EvidenceState, str]]) -> str:

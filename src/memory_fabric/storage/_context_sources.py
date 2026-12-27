@@ -10,14 +10,17 @@ from typing import Any
 from memory_fabric.paths import global_memory_dir, local_memory_dir
 from memory_fabric.storage._evidence import note_rank_text
 from memory_fabric.storage._shared import (
+    _CLOSED_WITHOUT_SUCCESSOR,
     PRIORITY_ORDER,
+    _is_direct_memory_path,
     _is_ignored_local_memory_path,
     _is_steering_file,
     _is_store_path,
-    _iter_markdown_files,
     _path_to_store_path,
     _read_memory_path,
+    _retrieval_status,
     _safe_parse_for_sort,
+    _searchable_paths,
     _steering_context_enabled,
     estimate_tokens,
 )
@@ -87,16 +90,16 @@ def _load_always_on(
                 "occupy the always-on budget."
             )
             continue
-        status = str(metadata.get("review_status") or "").strip().lower()
+        status = _retrieval_status(metadata).strip().lower()
         successor = str(metadata.get("superseded_by") or "").strip()
         # Age-only stale is not a reason to hide steering. Stub only when a
         # successor closed it or evidence is broken.
-        if successor or status == "broken-evidence":
+        if successor or status in {"broken-evidence", _CLOSED_WITHOUT_SUCCESSOR}:
             summary = str(metadata.get("summary") or "").strip()
-            reason = f"closed by `{successor}`" if successor else "broken-evidence"
-            stub_body = f"Summary: {summary}\n\n[closed steering — full body omitted ({reason})]\n"
-            body = stub_body
-            warnings.append(f"Packed closed steering `{path.name}` as summary only ({reason}).")
+            reason = f"closed by `{successor}`" if successor else status
+            prefix = f"Summary: {summary}\n\n" if successor and status != "broken-evidence" else ""
+            body = f"{prefix}[closed steering — full body omitted ({reason})]\n"
+            warnings.append(f"Packed closed steering `{path.name}` as a stub ({reason}).")
         key = f"local/{section_name}"
         fragment = _format_fragment(key, body, metadata)
         fragments.append(fragment)
@@ -126,10 +129,14 @@ def _collect_startup_maps(
     paths: list[Path] = []
     if memory_dir.exists():
         for path in sorted(memory_dir.glob("*.md")):
-            if _is_startup_map_path(memory_dir, path):
+            if _is_direct_memory_path(path) and _is_startup_map_path(memory_dir, path):
                 paths.append(path)
     store_index = memory_dir / "memory-store" / "index.md"
-    if not any(path.stem != "index" for path in paths) and store_index.is_file():
+    if (
+        not any(path.stem != "index" for path in paths)
+        and _is_direct_memory_path(store_index)
+        and store_index.is_file()
+    ):
         paths.append(store_index)
     sections: list[dict[str, Any]] = []
     for path in paths:
@@ -252,9 +259,18 @@ def _ensure_section_body(item: dict[str, Any], warnings: list[str], omitted: lis
     if item.get("text") is not None:
         return True
     path: Path = item["path"]
+    if not _is_direct_memory_path(path):
+        omitted.append(item["key"])
+        return False
     section_name, metadata, body, read_warning = _read_memory_path(path)
     if read_warning:
         warnings.append(read_warning)
+        omitted.append(item["key"])
+        return False
+    if (
+        _retrieval_status(metadata) in {"broken-evidence", _CLOSED_WITHOUT_SUCCESSOR}
+        or str(metadata.get("superseded_by") or "").strip()
+    ):
         omitted.append(item["key"])
         return False
     item["text"] = body
@@ -280,7 +296,7 @@ def _rank_sections(sections: list[dict[str, Any]], query: str | None) -> None:
             str(metadata.get("last_updated") or ""),
             key=str(item["key"]),
             query_present=bool(query_tokens),
-            review_status=str(metadata.get("review_status") or "") or None,
+            review_status=_retrieval_status(metadata) or None,
             superseded_by=str(metadata.get("superseded_by") or "") or None,
             role=str(metadata.get("role") or "") or None,
         )
@@ -292,7 +308,7 @@ def _is_startup_map_path(memory_dir: Path, path: Path) -> bool:
     if path == memory_dir / "memory-store" / "index.md":
         return True
     if path.parent == memory_dir and path.suffix == ".md":
-        if path.name == "consolidated_memory.md":
+        if path == memory_dir / "consolidated_memory.md":
             return False
         return not _is_steering_file(path)
     return False
@@ -310,7 +326,8 @@ def _steering_section_files(memory_dir: Path) -> list[Path]:
     return [
         path
         for path in sorted(memory_dir.glob("*.md"))
-        if not _is_ignored_local_memory_path(memory_dir, path)
+        if _is_direct_memory_path(path)
+        and not _is_ignored_local_memory_path(memory_dir, path)
         and _is_steering_file(path)
         and _steering_context_enabled(path)
     ]
@@ -324,22 +341,20 @@ def _ordered_context_files(cwd: str) -> list[Path]:
     are excluded here because `read_combined_context` always loads them in full.
     """
     memory_dir = local_memory_dir(cwd)
+    safe_paths = [path for path in _searchable_paths(memory_dir) if _is_direct_memory_path(path)]
     local_files = [
         path
-        for path in _iter_markdown_files(memory_dir)
+        for path in safe_paths
         if not _is_ignored_local_memory_path(memory_dir, path)
         and not _is_store_path(memory_dir, path)
         and not _is_steering_file(path)
     ]
     global_files = [
-        path for path in _iter_markdown_files(global_memory_dir()) if path.name != "directives.md"
+        path
+        for path in _searchable_paths(global_memory_dir())
+        if path.name != "directives.md" and _is_direct_memory_path(path)
     ]
-    store_root = memory_dir / "memory-store"
-    store_files = (
-        [p for p in _iter_markdown_files(store_root) if p.name != "index.md"]
-        if store_root.exists()
-        else []
-    )
+    store_files = [p for p in safe_paths if p.name != "index.md" and _is_store_path(memory_dir, p)]
 
     def sort_key(path: Path) -> tuple[int, int, str, str]:
         metadata, _body, _warning = _safe_parse_for_sort(path)

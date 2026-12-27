@@ -131,7 +131,7 @@ def build_parser(*, digest_only: bool = False) -> argparse.ArgumentParser:
         "--apply",
         dest="apply",
         action="store_true",
-        help="Update or clear broken-evidence and stale-line review markers",
+        help="Update evidence markers and withhold affected generated views until rebuilt",
     )
 
     failure_parser = add_command(

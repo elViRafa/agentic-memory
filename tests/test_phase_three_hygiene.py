@@ -199,7 +199,13 @@ def test_preview_preserves_review_files_and_applied_dream_retires_generated_map(
     monkeypatch.setenv("MEMORY_FABRIC_HOME", str(Path(project) / "isolated-home"))
     monkeypatch.setenv("MEMORY_FABRIC_STARTUP_MODE", "full")
     bundle = read_combined_context(project)
-    assert bundle["included_sections"] == ["local/index"]
+    # Even an incomplete legacy cache must retain both live steering sections.
+    assert bundle["included_sections"] == [
+        "local/framework-rules",
+        "local/ubiquitous-language",
+        "local/index",
+    ]
+    assert "A cached summary." in bundle["text"]
     assert body not in bundle["text"]
     coverage = _evaluate_section_coverage(memory, {})
     assert not any(check["id"].startswith("reviews_map_") for check in coverage["checks"])

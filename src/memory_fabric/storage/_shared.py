@@ -12,6 +12,7 @@ import os
 import re
 import stat
 from collections.abc import Iterable
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -110,7 +111,8 @@ def _is_direct_memory_path(path: Path) -> bool:
     # creation. Inspect each existing component without following the link.
     try:
         if LOCAL_MEMORY_DIR not in path.parts:
-            return path.resolve() == path
+            info = path.lstat()
+            return path.resolve() == path and not (stat.S_ISREG(info.st_mode) and info.st_nlink > 1)
         start = path.parts.index(LOCAL_MEMORY_DIR) + 1
         current = Path(*path.parts[:start])
         for part in path.parts[start:]:
@@ -179,7 +181,46 @@ _COMMITS_STORE_PREFIX = "episodic/commits/"
 
 def _has_broken_evidence(metadata: dict[str, Any]) -> bool:
     """Use only a structured marker, never a copied direct-read banner."""
-    return str(metadata.get("review_status") or "").strip().lower() == "broken-evidence"
+    return metadata.get("evidence_pending_rebuild") is True or any(
+        str(metadata.get(field) or "").strip().lower() == "broken-evidence"
+        for field in ("review_status", "evidence_status")
+    )
+
+
+# Derived projection for readers using the existing SQLite status column only.
+_CLOSED_WITHOUT_SUCCESSOR = "closed-without-successor"
+
+
+def _retrieval_status(metadata: dict[str, Any]) -> str:
+    """Project the verifier's exclusion into the existing ranking/index field."""
+    if _has_broken_evidence(metadata):
+        return "broken-evidence"
+    if metadata.get("closed_at") and not str(metadata.get("superseded_by") or "").strip():
+        return _CLOSED_WITHOUT_SUCCESSOR
+    return str(metadata.get("review_status") or "")
+
+
+def _preserve_exclusion(
+    previous: dict[str, Any], metadata: dict[str, Any], warnings: list[str], *, withdrawn: bool
+) -> None:
+    """A rewrite is not evidence verification. Withdrawal requires an explicit empty list."""
+    if not _has_broken_evidence(previous):
+        return
+    if withdrawn:
+        metadata.pop("evidence_status", None)
+        if metadata.get("review_status") == "broken-evidence":
+            metadata.pop("review_status")
+        warnings.append("Evidence withdrawn. The claim has not been verified.")
+        return
+    if str(metadata.get("review_status") or "").strip().lower() in {
+        "",
+        "stale-line",
+        "broken-evidence",
+    }:
+        metadata["review_status"] = "broken-evidence"
+    else:
+        metadata["evidence_status"] = "broken-evidence"
+    warnings.append("Evidence remains excluded pending verification.")
 
 
 def _index_group_key(store_path: str) -> str | None:
@@ -284,6 +325,60 @@ def _safe_parse_for_sort(path: Path) -> tuple[dict[str, Any], str, str | None]:
         return {}, "", str(exc)
 
 
+def _walk_memory_files(
+    memory_dir: Path, *, errors: list[str] | None = None
+) -> Iterable[tuple[str, os.DirEntry[str]]]:
+    """Prune ignored and redirected trees before descent on index and scan paths."""
+    pending = [(str(memory_dir), "")]
+    while pending:
+        directory, relative_dir = pending.pop()
+        prefix = f"{relative_dir}/" if relative_dir else ""
+        is_store_root = os.path.normcase(relative_dir) == "memory-store"
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if os.path.normcase(entry.name) in _IGNORED_LOCAL_MEMORY_DIRS:
+                        continue
+                    try:
+                        if entry.is_symlink() or (
+                            os.name == "nt"
+                            and entry.stat(follow_symlinks=False).st_reparse_tag
+                            == stat.IO_REPARSE_TAG_MOUNT_POINT
+                        ):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if not is_store_root or os.path.normcase(entry.name) != "reviews":
+                                pending.append((entry.path, prefix + entry.name))
+                        elif os.path.normcase(entry.name) != "consolidated_memory.md" and fnmatch(
+                            entry.name, "*.md"
+                        ):
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if (
+                                not relative_dir
+                                and os.path.normcase(entry.name) == "reviews.md"
+                                and (
+                                    not _is_direct_memory_path(Path(entry.path))
+                                    or _is_generated_review_map(memory_dir, Path(entry.path))
+                                )
+                            ):
+                                continue
+                            yield prefix + entry.name, entry
+                    except OSError as exc:
+                        if errors is not None:
+                            errors.append(f"Could not inspect {entry.path}: {exc}")
+        except OSError as exc:
+            if errors is not None:
+                errors.append(f"Could not enumerate {directory}: {exc}")
+
+
+def _searchable_paths(root: Path) -> Iterable[Path]:
+    """Stream eligible names. Recheck file links before reading a body."""
+    for relpath, entry in _walk_memory_files(root):
+        if os.path.normcase(relpath) != os.path.normcase("memory-store/index.md"):
+            yield Path(entry.path)
+
+
 def _iter_markdown_files(root: Path) -> Iterable[Path]:
     if not root.exists():
         return []
@@ -291,17 +386,17 @@ def _iter_markdown_files(root: Path) -> Iterable[Path]:
 
 
 def _is_generated_review_map(memory_dir: Path, path: Path) -> bool:
-    return path.name == "reviews.md" and path.parent == memory_dir and _is_generated_file(path)
+    return path == memory_dir / "reviews.md" and _is_generated_file(path)
 
 
 def _is_ignored_local_memory_path(
     memory_dir: Path, path: Path, *, include_legacy_reviews: bool = False
 ) -> bool:
     try:
-        relative_parts = path.relative_to(memory_dir).parts
+        relative_parts = tuple(os.path.normcase(p) for p in path.relative_to(memory_dir).parts)
     except ValueError:
         return False
-    if path.name == "consolidated_memory.md":
+    if os.path.normcase(path.name) == "consolidated_memory.md":
         return True
     return bool(_IGNORED_LOCAL_MEMORY_DIRS.intersection(relative_parts)) or (
         not include_legacy_reviews

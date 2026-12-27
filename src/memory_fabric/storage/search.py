@@ -31,9 +31,10 @@ from memory_fabric.storage._evidence import (
 )
 from memory_fabric.storage._shared import (
     _is_direct_memory_path,
-    _is_ignored_local_memory_path,
-    _iter_markdown_files,
+    _is_searchable_memory_path,
     _path_to_store_path,
+    _retrieval_status,
+    _searchable_paths,
     _store_reference,
     _validate_store_path,
 )
@@ -46,16 +47,6 @@ from memory_fabric.storage.related import RelatedRepo
 _CANDIDATE_CAP = 200
 # A verbatim phrase should outrank a file that only repeats the same words apart.
 _PHRASE_BOOST = 4.0
-
-
-def _is_generated_store_index(memory_dir: Path, path: Path) -> bool:
-    return path == memory_dir / "memory-store" / "index.md"
-
-
-def _is_searchable_memory_path(memory_dir: Path, path: Path) -> bool:
-    if _is_ignored_local_memory_path(memory_dir, path):
-        return False
-    return not _is_generated_store_index(memory_dir, path)
 
 
 def _owning_root(path: Path, roots: list[Path]) -> Path | None:
@@ -174,12 +165,15 @@ def keyword_search(
             raw = list(dict.fromkeys(preferred + raw))[:candidate_cap]
         if raw:
             backend = "ripgrep"
+    enumerated: dict[Path, list[Path]] = {}
     if not raw:
-        raw, scan_capped = _keyword_search_python(content, roots, candidate_cap)
+        raw, scan_capped = _keyword_search_python(
+            content, roots, candidate_cap, enumerated=enumerated
+        )
 
     notes = _load_candidates(raw)
     if scan_capped:
-        _recover_named_candidates(notes, content, roots)
+        _recover_named_candidates(notes, content, roots, enumerated)
     hits, phrase_hit = _rank_notes(query, content, notes)
     related_phrase = _include_related_hits(repos, query, content, hits)
     phrase_hit = phrase_hit or related_phrase
@@ -310,7 +304,7 @@ def _load_search_note(path: Path) -> _SearchNote | None:
         rank_text=note_rank_text(path.stem, metadata, body),
         priority=str(metadata.get("priority") or "medium"),
         updated=str(metadata.get("last_updated") or ""),
-        review_status=str(metadata.get("review_status") or ""),
+        review_status=_retrieval_status(metadata),
         successor=str(metadata.get("superseded_by") or "").strip(),
         role=str(metadata.get("role") or ""),
         body=body,
@@ -450,7 +444,7 @@ def _follow_successor(note: _SearchNote, by_path: dict[Path, _SearchNote]) -> _S
         path = root.joinpath(*parts).with_suffix(".md")
         if (
             path in seen
-            or _is_generated_store_index(root.parent, path)
+            or not _is_searchable_memory_path(root.parent, path)
             or not path.resolve().is_relative_to(root.resolve())
         ):
             return None
@@ -542,7 +536,9 @@ def _search_results(
             continue
         if note.state == "closed":
             line = 1
-            snippet = f"Historical lead (closed). Closed by `{note.successor}`."
+            snippet = "Historical lead (closed). " + (
+                f"Closed by `{note.successor}`." if note.successor else "No successor recorded."
+            )
         else:
             number, snippet = query_passage(note.body or "", terms, 360)
             line = note.first_line + number
@@ -576,7 +572,10 @@ def _load_candidates(paths: list[Path]) -> list[_SearchNote]:
 
 
 def _recover_named_candidates(
-    notes: list[_SearchNote], terms: list[str], roots: list[Path]
+    notes: list[_SearchNote],
+    terms: list[str],
+    roots: list[Path],
+    enumerated: dict[Path, list[Path]],
 ) -> None:
     """Reuse only slots that cannot pass the ranker's topical gate.
 
@@ -599,11 +598,8 @@ def _recover_named_candidates(
     named = (
         (-coverage, path)
         for root in roots
-        for path in root.rglob("*.md")
-        if (coverage := len(needles.intersection(tokenize(path.stem)))) >= 2
-        and path not in known
-        and _is_searchable_memory_path(root, path)
-        and path.is_file()
+        for path in (enumerated[root] if root in enumerated else _searchable_paths(root))
+        if (coverage := len(needles.intersection(tokenize(path.stem)))) >= 2 and path not in known
     )
     # Stream names instead of sorting and stat-ing the entire tree again.
     # Break equal-coverage ties by path, independent of traversal order.
@@ -626,6 +622,8 @@ def _keyword_search_rg(
         "--files-with-matches",
         "--null",
         "--ignore-case",
+        "--iglob" if os.name == "nt" else "--glob",
+        "*.md",
         "--glob",
         "!**/private/**",
         "--glob",
@@ -677,15 +675,22 @@ def _keyword_search_rg(
 
 
 def _keyword_search_python(
-    content_tokens: list[str], roots: list[Path], max_files: int
+    content_tokens: list[str],
+    roots: list[Path],
+    max_files: int,
+    *,
+    enumerated: dict[Path, list[Path]] | None = None,
 ) -> tuple[list[Path], bool]:
     needles = set(content_tokens)
     if not needles:
         return [], False
     results: list[Path] = []
     for root in roots:
-        for path in _iter_markdown_files(root):
-            if not _is_direct_memory_path(path) or not _is_searchable_memory_path(root, path):
+        paths = sorted(_searchable_paths(root))
+        if enumerated is not None:
+            enumerated[root] = paths
+        for path in paths:
+            if not _is_direct_memory_path(path):
                 continue
             try:
                 text = path.read_text(encoding="utf-8")

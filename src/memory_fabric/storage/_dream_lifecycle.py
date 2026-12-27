@@ -8,6 +8,7 @@ from pathlib import Path
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.storage._shared import (
     _get_section_key,
+    _has_broken_evidence,
     _is_generated_file,
     _is_ignored_local_memory_path,
     _iter_markdown_files,
@@ -53,7 +54,7 @@ def _update_candidate_lifecycle(candidate_root: Path, warnings: list[str]) -> No
                 continue
             lu_str = metadata.get("last_updated")
             status = str(metadata.get("review_status") or "").strip().lower()
-            if not lu_str:
+            if not lu_str or _has_broken_evidence(metadata):
                 continue
             if str(metadata.get("superseded_by") or "").strip():
                 continue

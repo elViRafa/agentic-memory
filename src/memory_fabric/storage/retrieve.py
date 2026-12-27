@@ -26,10 +26,10 @@ from memory_fabric.storage._evidence import (
 )
 from memory_fabric.storage._shared import (
     _is_direct_memory_path,
-    _is_ignored_local_memory_path,
     _is_steering_file,
-    _iter_markdown_files,
     _read_memory_path,
+    _retrieval_status,
+    _searchable_paths,
     _store_reference,
     estimate_tokens,
 )
@@ -148,7 +148,8 @@ def context_for_task(
             bundle["suggested_retry_budget"] = retry
             warnings.append(
                 f"Mandatory steering costs {steering_tokens} tokens. "
-                f"Retry with max_tokens={retry} for the first eligible passage."
+                f"Retry with max_tokens={retry} for the first eligible passage. "
+                "A match can be a different note. Check the reference and passage."
             )
         else:
             bundle["retrieval_status"] = "no_match"
@@ -171,11 +172,7 @@ def _task_candidates(
     if indexed is not None:
         return [item for item in indexed if classify_role(item["key"]) != "map"], True
 
-    paths = (
-        path
-        for path in _iter_markdown_files(memory_dir)
-        if not _is_ignored_local_memory_path(memory_dir, path)
-    )
+    paths = sorted(_searchable_paths(memory_dir))
     return _scan_task_candidates(paths, warnings), False
 
 
@@ -212,7 +209,7 @@ def _lifecycle(key: str, metadata: dict[str, Any]) -> tuple[EvidenceState, str]:
     successor = str(metadata.get("superseded_by") or "").strip()
     return evidence_state(
         key,
-        str(metadata.get("review_status") or ""),
+        _retrieval_status(metadata),
         successor,
         str(metadata.get("role") or ""),
     ), successor
@@ -337,7 +334,9 @@ def _task_fragment(
     source = item.get("source", "")
     label = f"{source}\n\n" if source else ""
     if state == "closed":
-        text = f"Historical lead (closed). `{key}` closed by `{successor}`."
+        text = f"Historical lead (closed). `{key}` " + (
+            f"closed by `{successor}`." if successor else "closed without a recorded successor."
+        )
         fragment = _format_fragment(key, text, metadata)
         if estimate_tokens(fragment) > cap:
             return None, True

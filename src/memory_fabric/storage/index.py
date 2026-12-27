@@ -18,7 +18,6 @@ import stat
 import struct
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from fnmatch import fnmatch
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -26,12 +25,13 @@ from typing import Any
 from memory_fabric.paths import local_memory_dir
 from memory_fabric.storage._evidence import note_rank_text
 from memory_fabric.storage._shared import (
-    _IGNORED_LOCAL_MEMORY_DIRS,
-    _is_generated_review_map,
+    _is_direct_memory_path,
     _is_steering_file,
     _is_store_path,
     _path_to_store_path,
     _read_memory_path,
+    _retrieval_status,
+    _walk_memory_files,
     estimate_tokens,
 )
 from memory_fabric.storage.ranking import tokenize
@@ -174,44 +174,20 @@ def _migrate_index(conn: sqlite3.Connection) -> bool:
 
 def _file_mtimes(memory_dir: Path) -> Iterator[tuple[str, float]]:
     """Walk markdown once, reusing directory-entry metadata where available."""
-    pending = [(str(memory_dir), "")]
-    while pending:
-        directory, relative_dir = pending.pop()
-        prefix = f"{relative_dir}/" if relative_dir else ""
-        is_store_root = os.path.normcase(relative_dir) == "memory-store"
+    errors: list[str] = []
+    for relative, entry in _walk_memory_files(memory_dir, errors=errors):
         try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if entry.name in _IGNORED_LOCAL_MEMORY_DIRS:
-                        continue
-                    try:
-                        if entry.is_symlink() or (
-                            os.name == "nt"
-                            and entry.stat(follow_symlinks=False).st_reparse_tag
-                            == stat.IO_REPARSE_TAG_MOUNT_POINT
-                        ):
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if not is_store_root or entry.name != "reviews":
-                                pending.append((entry.path, prefix + entry.name))
-                        elif entry.name != "consolidated_memory.md" and fnmatch(entry.name, "*.md"):
-                            file_stat = entry.stat()
-                            # Windows DirEntry.stat may omit the link count.
-                            if not file_stat.st_nlink:
-                                file_stat = os.stat(entry.path, follow_symlinks=False)
-                            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink > 1:
-                                continue
-                            if (
-                                not relative_dir
-                                and entry.name == "reviews.md"
-                                and _is_generated_review_map(memory_dir, Path(entry.path))
-                            ):
-                                continue
-                            yield prefix + entry.name, file_stat.st_mtime
-                    except OSError:
-                        continue
-        except (FileNotFoundError, NotADirectoryError):
+            file_stat = entry.stat(follow_symlinks=False)
+            # Windows DirEntry.stat may omit the link count.
+            if not file_stat.st_nlink:
+                file_stat = os.stat(entry.path, follow_symlinks=False)
+            if stat.S_ISREG(file_stat.st_mode) and file_stat.st_nlink == 1:
+                yield relative, file_stat.st_mtime
+        except FileNotFoundError:
             continue
+    if errors:
+        # An unreadable subtree is not a deletion. Abort before pruning cached rows.
+        raise OSError(errors[0])
 
 
 def sync_index(cwd: str) -> sqlite3.Connection | None:
@@ -219,7 +195,10 @@ def sync_index(cwd: str) -> sqlite3.Connection | None:
     memory_dir = local_memory_dir(cwd)
     if not memory_dir.exists():
         return None
-    conn = _open(index_db_path(memory_dir))
+    db_path = index_db_path(memory_dir)
+    if not _is_direct_memory_path(db_path):
+        return None
+    conn = _open(db_path)
     if conn is None:
         return None
     try:
@@ -244,9 +223,11 @@ def sync_index(cwd: str) -> sqlite3.Connection | None:
         # Preserve path order on updates while keeping path objects off the warm scan.
         for path, relpath, mtime in sorted(changed):
             prev = existing.get(relpath)
+            if not _is_direct_memory_path(path):
+                raise OSError("Index source changed to a link during synchronization")
             try:
                 raw = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+            except (FileNotFoundError, UnicodeDecodeError):
                 if prev is not None:
                     conn.execute("DELETE FROM files WHERE relpath = ?", (relpath,))
                 continue
@@ -313,7 +294,7 @@ def sync_index(cwd: str) -> sqlite3.Connection | None:
                     summary,
                     json.dumps(tags, ensure_ascii=False),
                     str(metadata.get("last_updated") or ""),
-                    str(metadata.get("review_status") or ""),
+                    _retrieval_status(metadata),
                     str(metadata.get("superseded_by") or ""),
                     str(metadata.get("role") or ""),
                     estimate_tokens(raw),

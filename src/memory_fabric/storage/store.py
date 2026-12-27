@@ -25,6 +25,7 @@ from memory_fabric.storage._shared import (
     _has_broken_evidence,
     _is_ignored_local_memory_path,
     _path_to_store_path,
+    _preserve_exclusion,
     _resolve_store_file,
     estimate_tokens,
 )
@@ -158,9 +159,10 @@ def write_memory_store(
                 )
             else:
                 previous_metadata = dict(metadata)
-                if mode == "replace":
-                    # Reset derived state. Guard previously broken citations below,
-                    # after merging all incoming metadata.
+                if mode == "replace" and str(
+                    metadata.get("review_status") or ""
+                ).strip().lower() in {"broken-evidence", "stale-line"}:
+                    # Only verifier-owned states are derived. Keep explicit reviews.
                     metadata.pop("review_status", None)
 
         if needs_fresh_metadata:
@@ -177,6 +179,7 @@ def write_memory_store(
 
         # Check if the input content starts with frontmatter, and extract it
         input_body = content
+        input_meta: dict = {}
         incoming_priority = priority is not None
         if content.lstrip().startswith("---"):
             try:
@@ -246,20 +249,18 @@ def write_memory_store(
         # Metadata-only appends leave the existing body and review state intact.
         if (mode == "replace" or redacted.strip()) and (
             str(metadata.get("review_status") or "").strip().lower() == "stale"
+            and not _has_broken_evidence(previous_metadata or {})
         ):
             metadata.pop("review_status", None)
         if evidence is not None:
             metadata["evidence"] = evidence
-        # Rewriting prose or tags cannot establish that citations now resolve.
-        # Keep the verifier's exclusion until a complete check or explicit removal.
-        if (
-            previous_metadata
-            and _has_broken_evidence(previous_metadata)
-            and previous_metadata.get("evidence")
-            and metadata.get("evidence") != []
-        ):
-            metadata["review_status"] = "broken-evidence"
-            warnings.append("Evidence remains excluded pending verification.")
+        if previous_metadata:
+            _preserve_exclusion(
+                previous_metadata,
+                metadata,
+                warnings,
+                withdrawn=evidence == [] or (evidence is None and input_meta.get("evidence") == []),
+            )
         # Honour supersedes: in content frontmatter when the caller embedded it.
         raw = metadata.pop("supersedes", None)
         if supersedes is None and raw is not None:

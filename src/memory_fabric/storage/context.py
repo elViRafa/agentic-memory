@@ -26,13 +26,18 @@ from memory_fabric.storage._context_sources import _load_always_on as _load_alwa
 from memory_fabric.storage._context_sources import _ordered_context_files as _ordered_context_files
 from memory_fabric.storage._context_sources import _section_key as _section_key
 from memory_fabric.storage._context_sources import _warn_steering_budget as _warn_steering_budget
-from memory_fabric.storage._evidence import note_rank_text
+from memory_fabric.storage._evidence import historical_lead, note_rank_text
 from memory_fabric.storage._shared import (
+    _CLOSED_WITHOUT_SUCCESSOR,
     FRAGMENT_MARKER,
     _has_broken_evidence,
+    _is_direct_memory_path,
     _is_ignored_local_memory_path,
+    _is_steering_file,
     _path_to_store_path,
     _read_memory_path,
+    _retrieval_status,
+    _walk_memory_files,
     estimate_tokens,
 )
 from memory_fabric.storage.close import (
@@ -134,14 +139,12 @@ def _cap_section_text(full_text: str, metadata: dict[str, Any], cap: int) -> tup
     return head + marker, True
 
 
-def _source_files_for_cache(memory_dir: Path, consolidated_path: Path) -> list[Path]:
-    return [
-        p
-        for p in memory_dir.rglob("*.md")
-        if p != consolidated_path
-        and p.is_file()
-        and not _is_ignored_local_memory_path(memory_dir, p)
-    ]
+def _source_files_for_cache(memory_dir: Path) -> list[Path]:
+    errors: list[str] = []
+    files = [Path(entry.path) for _, entry in _walk_memory_files(memory_dir, errors=errors)]
+    if errors or any(not _is_direct_memory_path(path) for path in files):
+        raise OSError("Cannot establish consolidated cache freshness")
+    return files
 
 
 def _try_consolidated_cache(
@@ -155,36 +158,58 @@ def _try_consolidated_cache(
     memory_dir = local_memory_dir(cwd)
     consolidated_path = memory_dir / "consolidated_memory.md"
     tier0 = global_memory_dir() / "directives.md"
-    if not consolidated_path.exists() or tier0.exists():
+    if (
+        not consolidated_path.exists()
+        or tier0.exists()
+        or not _is_direct_memory_path(consolidated_path)
+    ):
         return None
     try:
         cache_mtime = consolidated_path.stat().st_mtime
-        source_files = _source_files_for_cache(memory_dir, consolidated_path)
+        source_files = _source_files_for_cache(memory_dir)
         if any(p.stat().st_mtime > cache_mtime for p in source_files):
             return None
         content = consolidated_path.read_text(encoding="utf-8")
         parts = FRAGMENT_MARKER.split(content)
         if parts[0].strip():
             return None
-        fragments = []
-        included = []
-        prompt_path = memory_dir / "memory_prompt.txt"
-        if prompt_path.exists() and (prompt := prompt_path.read_text(encoding="utf-8").strip()):
-            included.append("local/memory_prompt")
-            fragments.append(
-                _format_fragment(
-                    "local/memory_prompt", f"Memory Prompt Steering Instructions:\n{prompt}"
-                )
-            )
+        fragments: list[str] = []
+        included: list[str] = []
+        warnings: list[str] = []
+        _load_always_on(cwd, memory_dir, fragments, included, warnings)
+        steering_tokens = estimate_tokens(_assemble_fragments(fragments))
+        # Cached steering must never override the current routing or placeholder policy.
+        live_steering = {
+            f"local/{path.stem}"
+            for path in source_files
+            if path.parent == memory_dir and _is_steering_file(path)
+        }
+        live_keys = {
+            "store/" + _path_to_store_path(memory_dir / "memory-store", path)
+            if path.is_relative_to(memory_dir / "memory-store")
+            else f"local/{path.stem}"
+            for path in source_files
+        }
         for key, raw in zip(parts[1::2], parts[2::2], strict=True):
-            if key == "local/memory_prompt" or key.startswith("store/reviews/"):
+            if (
+                key not in live_keys
+                or key in live_steering
+                or key in included
+                or key == "local/memory_prompt"
+                or key.startswith("store/reviews/")
+            ):
                 continue
             body = raw.lstrip("\n")
             metadata, body = parse_frontmatter(body) if body.startswith("---\n") else ({}, body)
-            if _has_broken_evidence(metadata) or (
-                key == "local/reviews" and metadata.get("generated")
+            if (
+                _has_broken_evidence(metadata)
+                or metadata.get("closed_at")
+                or historical_lead(key, metadata)
+                or (key == "local/reviews" and metadata.get("generated"))
             ):
                 continue
+            if successor := str(metadata.get("superseded_by") or "").strip():
+                body = f"Closed by `{successor}`."
             fragments.append(_format_fragment(key, body, metadata))
             included.append(key)
         full_content = _assemble_fragments(fragments)
@@ -197,7 +222,8 @@ def _try_consolidated_cache(
             "omitted_sections": [],
             "token_budget": max_tokens,
             "estimated_tokens": est_tokens,
-            "warnings": [f"Tier 0 directives not found: {tier0}"],
+            "mandatory_steering_tokens": steering_tokens,
+            "warnings": warnings,
         }
         return _with_pack_stats(
             cwd,
@@ -216,8 +242,8 @@ def _posture_slot_eligible(metadata: dict[str, Any], store_path: str) -> bool:
     """True when a store file may occupy the always-pinned posture slot."""
     if str(metadata.get("superseded_by") or "").strip():
         return False
-    status = str(metadata.get("review_status") or "").strip().lower()
-    if status in {"stale", "broken-evidence"}:
+    status = _retrieval_status(metadata).strip().lower()
+    if status in {"stale", "broken-evidence", _CLOSED_WITHOUT_SUCCESSOR}:
         return False
     role = str(metadata.get("role") or "") or None
     return is_posture_path(store_path, role=role)
@@ -233,7 +259,11 @@ def _iter_posture_candidate_paths(store_root: Path) -> list[Path]:
     found: list[Path] = []
     try:
         for path in store_root.rglob("current-posture*.md"):
-            if path.is_file():
+            if (
+                _is_direct_memory_path(path)
+                and not _is_ignored_local_memory_path(store_root.parent, path)
+                and path.is_file()
+            ):
                 found.append(path)
     except OSError:
         return []
@@ -453,7 +483,11 @@ def _pack_sections(
         metadata = item.get("metadata") or {}
         score = float(item.get("score") or 0)
         successor = str(metadata.get("superseded_by") or "").strip()
-        if _has_broken_evidence(metadata) or (score <= 0 and (query_present or successor)):
+        if (
+            _retrieval_status(metadata) in {"broken-evidence", _CLOSED_WITHOUT_SUCCESSOR}
+            or historical_lead(key, metadata)
+            or (score <= 0 and (query_present or successor))
+        ):
             # Closed facts stay out of the body but leave a one-line pointer.
             if successor and packable > 0:
                 line = f"`{key}` closed by `{successor}`"

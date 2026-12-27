@@ -81,7 +81,10 @@ shortlist of the original size. Only current notes can fill those slots. Existin
 topical candidates keep their places in the pool, although BM25 scores can shift
 when the pool changes. No lexical threshold or semantic weight changes.
 
-This costs a filename traversal when spare slots exist. The shortlist bound
+Python reuses its sorted file list for each root it already scanned. Ripgrep
+still needs a filename walk when spare slots exist because a filename can
+match even when the body does not. Both walks prune ignored directories,
+symlinks and junctions. Ripgrep searches Markdown files only. The shortlist bound
 does not limit directory size, ripgrep output or individual note length. Targets
 named only in the body can still be missed, as can late matches when all slots
 are topical. Keep SQLite enabled and test actual task packs separately. The task
