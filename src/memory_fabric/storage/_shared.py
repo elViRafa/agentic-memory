@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 from collections.abc import Iterable
 from fnmatch import fnmatch
 from pathlib import Path
@@ -121,7 +122,7 @@ def _is_direct_memory_path(path: Path) -> bool:
             if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
                 return False
             if stat.S_ISLNK(info.st_mode) or (
-                os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+                sys.platform == "win32" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
             ):
                 return False
     except FileNotFoundError:
@@ -341,7 +342,7 @@ def _walk_memory_files(
                         continue
                     try:
                         if entry.is_symlink() or (
-                            os.name == "nt"
+                            sys.platform == "win32"
                             and entry.stat(follow_symlinks=False).st_reparse_tag
                             == stat.IO_REPARSE_TAG_MOUNT_POINT
                         ):

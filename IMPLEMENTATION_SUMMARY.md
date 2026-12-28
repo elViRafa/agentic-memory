@@ -9,6 +9,7 @@
 - `src/memory_fabric/storage/index.py` — Bumped `SCHEMA_VERSION = 7`; extended `_migrate_index` to migrate v3–v6 via `UPDATE files SET rank_body_offset = NULL` (avoiding `ON DELETE CASCADE` on `embeddings`).
 - `src/memory_fabric/storage/verify.py` — Handled EOF `\n---` delimiter and caught `ValueError` in `_invalidate_views`.
 - `README.md` — Documented automatic schema v7 re-projection in Upgrade and rollback.
+- `src/memory_fabric/storage/_shared.py` — Switched Windows reparse-tag guards from `os.name == "nt"` to `sys.platform == "win32"` for Linux `mypy` narrowing.
 - `tests/test_acceptance.py` — Added 4 regression tests for v6→v7 re-projection, warm embedding preservation, interrupted migration recovery, and EOF/malformed view invalidation.
 
 **Key changes:**
@@ -19,7 +20,8 @@
 **Status & Testing:**
 - Windows isolated venv (Python 3.14.0, `mcp==2.4.1`, `pytest==9.2.0`): `766 passed, 11 skipped, 275 subtests passed` (`0` failed; skips are 2 Windows symlinks, 1 opt-in Codex CLI, 8 missing `rg`).
 - `ai-memory verify --no-mark`: `ok: True` (11 files, 29 resolved, 0 broken).
-- `ruff check .`, `ruff format --check .` (155 files), `mypy src/memory_fabric` (99 files), and `git diff --check` all passed.
+- `ruff check .`, `ruff format --check .` (155 files), `mypy --platform linux` / `--platform win32 src/memory_fabric` (99 files), and `git diff --check` all passed.
+- GitHub Actions Draft PR #4 initial run passed 13/14 jobs (all 12 OS/Python matrix jobs including all 3 native Linux symlink tests with 0 skips, plus `memory-drift`, 87.81% / 87.53% coverage); fixed the sole Linux `mypy` failure (`os.name == "nt"` → `sys.platform == "win32"` in `_shared.py`).
 
 **Notes / Next steps (optional):**
 - Package version remains `1.8.1` for Gate 1; `1.9.0` bump is deferred to the post-merge Gate 2 release PR.
