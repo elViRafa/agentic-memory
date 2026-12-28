@@ -21,7 +21,9 @@ from memory_fabric.storage._shared import (
     _is_ignored_local_memory_path,
 )
 from memory_fabric.storage.hygiene import (
-    high_priority_inflation,
+    HIGH_PRIORITY_WARN_ABSOLUTE,
+    HIGH_PRIORITY_WARN_FRACTION,
+    HIGH_PRIORITY_WARN_MIN_FILES,
     is_weak_summary,
     steering_body_is_placeholder,
     store_priority_counts,
@@ -184,7 +186,11 @@ def _evaluate_section_coverage(
 
 
 def _evaluate_metadata_quality(
-    cwd: str, sections: dict[str, dict[str, Any]], memory_dir: Path | None = None
+    cwd: str,
+    sections: dict[str, dict[str, Any]],
+    memory_dir: Path | None = None,
+    *,
+    strict_priority_count: bool = False,
 ) -> EvalCategory:
     checks: list[EvalCheck] = []
 
@@ -199,7 +205,7 @@ def _evaluate_metadata_quality(
             _check(
                 f"{broken['key']}_evidence_broken",
                 "fail",
-                "medium",
+                "high",
                 f"{broken['key']} cites evidence that no longer resolves: "
                 + "; ".join(broken["problems"]),
                 "Run `ai-memory verify` and update or remove the stale citation.",
@@ -216,8 +222,30 @@ def _evaluate_metadata_quality(
                 "Run 'ai-memory verify --check' to find line numbers to update.",
             )
         )
-    if verify_result["checked_files"] and not (
-        verify_result["broken"] or verify_result["stale_lines"]
+    counts = verify_result["coverage"]
+    if counts["skipped"]:
+        checks.append(
+            _check(
+                "evidence_skipped",
+                "warn",
+                "low",
+                f"{counts['skipped']} reference(s) skipped.",
+                "Run ai-memory verify to review unsupported references and repository aliases.",
+            )
+        )
+    if counts["untested"] or verify_result["unreadable_files"]:
+        checks.append(
+            _check(
+                "evidence_untested",
+                "warn",
+                "low",
+                f"{counts['untested']} reference(s) untested, "
+                f"{verify_result['unreadable_files']} file(s) unreadable.",
+                "Review verification warnings and retry.",
+            )
+        )
+    elif counts["resolved"] and not (
+        counts["broken"] or counts["skipped"] or verify_result["stale_lines"]
     ):
         checks.append(
             _check(
@@ -312,14 +340,21 @@ def _evaluate_metadata_quality(
             )
 
     high, total = store_priority_counts((memory_dir or local_memory_dir(cwd)) / "memory-store")
-    if high_priority_inflation(high, total):
+    ratio = total >= HIGH_PRIORITY_WARN_MIN_FILES and high / total >= HIGH_PRIORITY_WARN_FRACTION
+    if ratio or high >= HIGH_PRIORITY_WARN_ABSOLUTE:
+        blocking = ratio or strict_priority_count
+        threshold = (
+            f"share >= {HIGH_PRIORITY_WARN_FRACTION:.0%}"
+            if ratio
+            else f"count >= {HIGH_PRIORITY_WARN_ABSOLUTE}"
+        )
         checks.append(
             _check(
                 "priority_inflation",
-                "fail",
-                "high",
-                f"{high}/{total} store files are priority=high, so ranking cannot prefer live facts.",
-                "Keep high for live constraints; demote *-complete and historical handoffs to low.",
+                "fail" if blocking else "warn",
+                "high" if blocking else "low",
+                f"{high}/{total} store files are priority=high ({threshold}).",
+                "Keep high for live constraints and demote historical handoffs.",
             )
         )
 
@@ -350,7 +385,9 @@ def _evaluate_metadata_quality(
                 "Run ai-memory init and add valid memory files.",
             )
         )
-    return _category("metadata_quality", MEMORY_WEIGHTS["metadata_quality"], checks)
+    category = _category("metadata_quality", MEMORY_WEIGHTS["metadata_quality"], checks)
+    category["evidence_counts"] = counts
+    return category
 
 
 def _evaluate_safety_privacy(memory_dir: Path, sections: dict[str, dict[str, Any]]) -> EvalCategory:

@@ -1,0 +1,22 @@
+project,target,body,alias,en,pt
+notification-droid,architecture/current-pix-policy,Only approved Pix alerts are forwarded after validation.,alertas-aprovados-encaminhados,Which approved Pix alerts are forwarded by the app?,Quais alertas Pix aprovados são encaminhados pelo aplicativo?
+notification-droid,architecture/capture,Capture active notifications on reconnection.,capturar-notificacoes-ativas,When do we capture active notifications?,Quando capturar notificações ativas?
+notification-droid,architecture/offline,Acompanhar boletos offline na fila local.,track-offline-bills,How do we track bills offline?,Como acompanhar boletos offline?
+notification-droid,architecture/removal,Remove pending notifications after confirmation.,remover-notificacoes-pendentes,When should we remove pending notifications?,Quando remover notificações pendentes?
+notification-droid,architecture/retry,Retry failed delivery from the outbox.,repetir-entrega-falha,How do we retry a failed delivery?,Como repetir uma entrega com falha?
+notification-droid,architecture/device,The phone reports its connection state.,estado-conexao-celular,Where is phone connection state reported?,Onde verificar o estado da conexão do celular?
+Controle-gastos,architecture/category-allocations,Split a transaction across multiple categories using FIN-06.,dividir-transacao-categorias,How do I split a transaction across multiple categories?,Como dividir uma transação em várias categorias?
+Controle-gastos,architecture/forecast,A cash forecast includes future payments.,previsao-caixa,What feeds the cash forecast?,O que entra na previsão de caixa?
+Controle-gastos,architecture/budgets,Emitir avisos de orçamento mensal por limite.,monthly-budget-warnings,When are monthly budget warnings sent?,Quando emitir avisos de orçamento mensal?
+irglobal-app,decisions/ibkr-csv-import,Select an IBKR CSV file to import it in the app.,importar-arquivo,How does the app import an IBKR CSV file?,Como importar o arquivo CSV da IBKR no aplicativo?
+irglobal-app,architecture/device,Test local builds on a physical phone.,testar-celular-fisico,How to test builds on a physical phone?,Como testar no celular físico?
+irglobal-app,architecture/progress,Show calculation progress on the home screen.,progresso-calculo,Where is calculation progress shown?,Onde mostrar o progresso do cálculo?
+irglobal-app,architecture/notice,Exibir aviso de saldo em dinheiro no resumo.,cash-balance-notice,When does the cash balance notice appear?,Quando exibir o aviso de saldo em dinheiro?
+irglobal-app,architecture/release,Prepare the Android release bundle for review.,preparar-publicacao,How to prepare an Android release?,Como preparar uma publicação para Android?
+app-calculo-ativos-exterior,architecture/brokers/ibkr-csv-parser,The IBKR CSV parser reads activity sections.,leitor-extrato,How does the IBKR CSV parser work?,Como funciona o parser de CSV da IBKR?
+app-calculo-ativos-exterior,decisions/credit,Match foreign tax credit to an investment.,credito-imposto-exterior,How is foreign tax credit matched?,Como vincular crédito de imposto no exterior?
+app-calculo-ativos-exterior,decisions/statement,Validate activity statement headers before parsing.,validar-cabecalhos-extrato,How to validate activity statement headers?,Como validar cabeçalhos do extrato?
+app-calculo-ativos-exterior,decisions/balance,Não inventar saldo ausente na declaração.,missing-cash-balance,What if a cash balance is missing?,Como tratar saldo ausente na declaração?
+app-calculo-ativos-exterior,decisions/loss,Record a loss carryforward for later periods.,compensar-prejuizos,How is a loss carryforward recorded?,Como compensar prejuízos depois?
+search-sermons,architecture/sources,Show citations for retrieved passages.,citacoes-trechos,Where are citations for retrieved passages?,Onde ver citações dos trechos?
+GamePilgrimProgress,architecture/levels,Verify jump reachability across platforms.,alcance-saltos-plataformas,How to verify jump reachability?,Como conferir o alcance dos saltos entre plataformas?

@@ -50,7 +50,12 @@ from memory_fabric.templates import SECTION_TEMPLATES, now_iso
 
 
 async def evaluate_memory_fabric(
-    cwd: str, save_report: bool = True, llm_review: bool = False, context: Any = None
+    cwd: str,
+    save_report: bool = True,
+    llm_review: bool = False,
+    context: Any = None,
+    *,
+    strict_priority_count: bool = False,
 ) -> EvalResult:
     root = project_root(cwd)
     memory_dir = local_memory_dir(root)
@@ -93,7 +98,7 @@ async def evaluate_memory_fabric(
         _evaluate_section_coverage(memory_dir, sections),
         _evaluate_retrieval_readiness(cwd),
         _evaluate_retrieval_quality(cwd, store_bodies=store_bodies),
-        _evaluate_metadata_quality(cwd, sections),
+        _evaluate_metadata_quality(cwd, sections, strict_priority_count=strict_priority_count),
         _evaluate_safety_privacy(memory_dir, sections),
     ]
     warnings.extend(_section_load_warnings(sections))

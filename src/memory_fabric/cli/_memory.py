@@ -46,6 +46,7 @@ from memory_fabric.storage import (
     rollback,
     write_memory_store,
 )
+from memory_fabric.storage._read_recovery import MissingStoreRead
 
 
 def run(args: argparse.Namespace, cwd: str, parser: argparse.ArgumentParser) -> int:
@@ -164,6 +165,7 @@ def run(args: argparse.Namespace, cwd: str, parser: argparse.ArgumentParser) -> 
             eval_result = asyncio.run(
                 evaluate_memory_fabric(
                     cwd,
+                    strict_priority_count=args.strict_priority_count,
                     save_report=not args.no_save,
                     llm_review=args.llm_review,
                 )
@@ -248,7 +250,21 @@ def run(args: argparse.Namespace, cwd: str, parser: argparse.ArgumentParser) -> 
             _print_result(store_write_result, args.json)
             return 0
         elif store_action == "read":
-            store_read_result = read_memory_store(cwd, store_path=args.store_path)
+            try:
+                store_read_result = read_memory_store(
+                    cwd, store_path=args.store_path, retry_from=args.retry_from
+                )
+            except MissingStoreRead as exc:
+                if args.json:
+                    _print_result(exc.payload, True)
+                else:
+                    print(f"ai-memory: {exc.code}: {exc.payload['message']}", file=sys.stderr)
+                    for suggestion in exc.suggestions:
+                        print(
+                            f"  store read {suggestion} --retry-from {args.store_path}",
+                            file=sys.stderr,
+                        )
+                return 1
             _print_result(store_read_result, args.json)
             return 0
         elif store_action == "list":

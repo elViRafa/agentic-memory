@@ -68,6 +68,11 @@ class PackStats(TypedDict):
 RetrievalStatus = Literal["matched", "historical_only", "no_match", "budget_limited"]
 
 
+class StoreReference(TypedDict):
+    cwd: str
+    store_path: str
+
+
 class ContextBundle(TypedDict):
     text: str
     included_sections: list[str]
@@ -76,6 +81,9 @@ class ContextBundle(TypedDict):
     estimated_tokens: int
     warnings: list[str]
     pack_stats: NotRequired[PackStats | None]
+    store_references: NotRequired[dict[str, StoreReference] | None]
+    mandatory_steering_tokens: NotRequired[int | None]
+    suggested_retry_budget: NotRequired[int | None]
     retrieval_status: NotRequired[RetrievalStatus | None]
 
 
@@ -93,6 +101,8 @@ class SearchResult(TypedDict):
     path: str
     line: int
     snippet: str
+    cwd: NotRequired[str]
+    store_path: NotRequired[str]
     backend: NotRequired[str]  # 'ripgrep' | 'python' — which search backend was used
     score: NotRequired[float]  # BM25 * priority * recency; present after ranking
 
@@ -410,7 +420,26 @@ class EvalCheck(TypedDict):
     command: NotRequired[str]
 
 
+class EvidenceCounts(TypedDict):
+    resolved: int
+    broken: int
+    skipped: int
+    untested: int
+
+
+class RetrievalCoverage(TypedDict):
+    status: Literal["pass", "fail", "untested"]
+    passed: int
+    failed: int
+
+
+class EvalCoverage(TypedDict):
+    evidence: EvidenceCounts
+    retrieval: RetrievalCoverage
+
+
 class EvalCategory(TypedDict):
+    evidence_counts: NotRequired[EvidenceCounts]
     name: str
     score: int
     status: Literal["pass", "warn", "fail"]
@@ -420,6 +449,9 @@ class EvalCategory(TypedDict):
 
 class EvalResult(TypedDict):
     kind: Literal["memory"]
+    blocking_reasons: list[EvalCheck]
+    advisories: list[EvalCheck]
+    coverage: EvalCoverage
     generated_at: str
     cwd: str
     memory_dir: str

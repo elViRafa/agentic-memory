@@ -1,0 +1,58 @@
+project,expected,language,query
+notification-droid,current-pix-policy,en,Do Pix alerts need approval before forwarding?
+notification-droid,current-pix-policy,pt,Quais avisos do Pix seguem adiante depois do aceite?
+notification-droid,capture,en,Does reconnection pick up notifications already on screen?
+notification-droid,capture,pt,Ao reconectar dá para recuperar as notificações que continuam ativas?
+notification-droid,offline,en,Can I follow unpaid invoices without internet?
+notification-droid,offline,pt,Os boletos ficam numa fila quando a rede cai?
+notification-droid,removal,en,Does confirmation clear pending items?
+notification-droid,removal,pt,Depois de confirmar posso apagar os avisos em espera?
+notification-droid,retry,en,What happens if delivery from the outbox fails?
+notification-droid,retry,pt,Uma falha na entrega dispara outra tentativa?
+notification-droid,device,en,How can we tell if the handset is online?
+notification-droid,device,pt,O celular avisa quando a conexão muda?
+Controle-gastos,category-allocations,en,Can one purchase count towards several spending buckets?
+Controle-gastos,category-allocations,pt,Consigo ratear a mesma compra entre duas categorias?
+Controle-gastos,forecast,en,Are scheduled payments part of the forecast?
+Controle-gastos,forecast,pt,Como vejo a projeção do fluxo de caixa?
+Controle-gastos,budgets,en,Will I get warnings near my budget ceiling?
+Controle-gastos,budgets,pt,O limite mensal dispara algum alerta?
+irglobal-app,ibkr-csv-import,en,Can I load a brokerage file from IBKR?
+irglobal-app,ibkr-csv-import,pt,Qual arquivo da corretora serve para importar os dados?
+irglobal-app,device,en,Can a development build run on real hardware?
+irglobal-app,device,pt,Como testar a versão local no aparelho?
+irglobal-app,progress,en,Does the home page show how far the calculation has got?
+irglobal-app,progress,pt,Tem como acompanhar o andamento da conta?
+irglobal-app,notice,en,Why is there a notice about my cash holdings?
+irglobal-app,notice,pt,Por que aparece saldo no resumo?
+irglobal-app,release,en,Which bundle goes to Android review?
+irglobal-app,release,pt,Como gerar o pacote para a loja?
+app-calculo-ativos-exterior,ibkr-csv-parser,en,Which activity rows does the IBKR reader consume?
+app-calculo-ativos-exterior,ibkr-csv-parser,pt,Quem interpreta as linhas da corretora?
+app-calculo-ativos-exterior,credit,en,Can overseas withholding offset my tax bill?
+app-calculo-ativos-exterior,credit,pt,Como aproveitar o imposto pago no exterior?
+app-calculo-ativos-exterior,statement,en,Are column headers checked before parsing?
+app-calculo-ativos-exterior,statement,pt,Como conferir os cabeçalhos de um extrato novo?
+app-calculo-ativos-exterior,balance,en,Should I assume zero if funds are omitted?
+app-calculo-ativos-exterior,balance,pt,E se a declaração vier sem saldo?
+app-calculo-ativos-exterior,loss,en,Can a loss offset gains in later years?
+app-calculo-ativos-exterior,loss,pt,Dá pra abater o resultado negativo no ano seguinte?
+search-sermons,sources,en,Can I see where each excerpt came from?
+search-sermons,sources,pt,Os trechos encontrados vêm com citações?
+GamePilgrimProgress,levels,en,Can the player jump between these platforms?
+GamePilgrimProgress,levels,pt,Como saber se o personagem chega ao outro lado?
+Controle-gastos,category-allocations,mix,FIN-06 permite split por compra?
+notification-droid,retry,mix,Como reenviar do outbox após falha?
+irglobal-app,ibkr-csv-import,mix,O import aceita CSV de outra conta IBKR?
+app-calculo-ativos-exterior,ibkr-csv-parser,mix,O leitor entende activity sections?
+notification-droid,capture|removal,amb,notifications
+notification-droid,capture|removal,amb,notificações
+app-calculo-ativos-exterior,statement|ibkr-csv-parser,amb,activity
+Controle-gastos,-,en,Can I split a restaurant reservation?
+Controle-gastos,-,pt,Como dividir a tela do navegador?
+notification-droid,-,pt,Como agendar um Pix recorrente?
+irglobal-app,-,en,Where are glacier temperatures logged?
+app-calculo-ativos-exterior,-,pt,Como podar uma jabuticabeira?
+search-sermons,-,en,UNKNOWN_SOURCE_872
+GamePilgrimProgress,-,pt,Qual o alcance do sinal de rádio?
+irglobal-app,-,en,Can I import a font file?

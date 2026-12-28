@@ -16,12 +16,14 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from contextlib import suppress
 
 from memory_fabric.contracts import WriteResult
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.paths import memory_store_dir
+from memory_fabric.storage._shared import _resolve_store_file
 from memory_fabric.storage.ranking import slugify, token_jaccard
-from memory_fabric.storage.store import read_memory_store, write_memory_store
+from memory_fabric.storage.store import write_memory_store
 from memory_fabric.templates import now_iso
 
 # Strip volatile specifics so the SAME kind of error (seen with different
@@ -147,6 +149,13 @@ def _find_similar_failure(cwd: str, normalized: str, structured_key: str) -> str
     return None
 
 
+def _next_occurrence(cwd: str, store_path: str) -> int:
+    # Internal upsert probes are not user reads or recovery attempts.
+    path = _resolve_store_file(cwd, store_path)
+    metadata, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+    return int(metadata.get("occurrences") or 0) + 1
+
+
 def write_failure_memory(
     cwd: str,
     error_summary: str,
@@ -172,8 +181,7 @@ def write_failure_memory(
     occurrences = 1
     matched = False
     try:
-        existing = read_memory_store(cwd, store_path)
-        occurrences = int(existing["metadata"].get("occurrences") or 0) + 1
+        occurrences = _next_occurrence(cwd, store_path)
         matched = True
     except FileNotFoundError:
         pass
@@ -183,11 +191,8 @@ def write_failure_memory(
         if similar_slug is not None:
             slug = similar_slug
             store_path = f"failures/{slug}"
-            try:
-                existing = read_memory_store(cwd, store_path)
-                occurrences = int(existing["metadata"].get("occurrences") or 0) + 1
-            except FileNotFoundError:
-                pass
+            with suppress(FileNotFoundError):
+                occurrences = _next_occurrence(cwd, store_path)
 
     block = (
         f"## Occurrence {occurrences} — {now_iso()}\n\n"

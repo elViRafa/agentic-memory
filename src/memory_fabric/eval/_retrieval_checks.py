@@ -19,10 +19,7 @@ from memory_fabric.storage import read_combined_context
 from memory_fabric.storage._shared import (
     FRAGMENT_MARKER,
 )
-from memory_fabric.storage.hygiene import (
-    is_posture_path,
-    store_priority_counts,
-)
+from memory_fabric.storage.hygiene import is_posture_path
 
 
 def _evaluate_retrieval_readiness(cwd: str) -> EvalCategory:
@@ -106,18 +103,6 @@ def _evaluate_retrieval_readiness(cwd: str) -> EvalCategory:
         )
 
     return _category("retrieval_readiness", MEMORY_WEIGHTS["retrieval_readiness"], checks)
-
-
-_RETRIEVAL_FIXTURE_MIN_STORE_FILES = 50
-
-
-def _store_file_count(memory_dir: Path) -> int:
-    store = memory_dir / "memory-store"
-    if not store.is_dir():
-        return 0
-    high, total = store_priority_counts(store)
-    del high
-    return total
 
 
 def _live_posture_pack_probe(cwd: str, memory_dir: Path) -> EvalCheck | None:
@@ -219,7 +204,7 @@ def _evaluate_retrieval_quality(
     """Score pack tasks + precision@k from a local retrieval fixture.
 
     Driven by ``.ai-memory/evals/retrieval.yaml`` (or ``.json``). No LLM.
-    Large stores (≥50 granular files) without fixtures fail. A sentence probe
+    Missing fixtures leave retrieval untested. A sentence probe
     and a live-posture pack probe always run when applicable.
     """
     from memory_fabric.storage.search import keyword_search
@@ -236,28 +221,15 @@ def _evaluate_retrieval_quality(
         checks.append(posture_probe)
 
     if not cases:
-        store_n = _store_file_count(memory_dir)
-        if store_n >= _RETRIEVAL_FIXTURE_MIN_STORE_FILES:
-            checks.append(
-                _check(
-                    "retrieval_fixtures_absent",
-                    "fail",
-                    "high",
-                    f"No .ai-memory/evals/retrieval.yaml on a {store_n}-file store — "
-                    "retrieval quality is unmeasured.",
-                    "Add {query, must_include_store_path / expected_store_paths} cases.",
-                )
+        checks.append(
+            _check(
+                "retrieval_fixtures_absent",
+                "warn",
+                "low",
+                "Retrieval untested. No usable retrieval.yaml or retrieval.json fixtures.",
+                "Add a query with expected store paths under .ai-memory/evals/.",
             )
-        else:
-            checks.append(
-                _check(
-                    "retrieval_fixtures_absent",
-                    "pass",
-                    "info",
-                    "No .ai-memory/evals/retrieval.yaml — retrieval fixture cases not scored.",
-                    "Add {query, must_include_store_path / expected_store_paths} cases.",
-                )
-            )
+        )
         return _category("retrieval_quality", MEMORY_WEIGHTS["retrieval_quality"], checks)
 
     try:
@@ -294,9 +266,10 @@ def _evaluate_retrieval_quality(
             )
         )
 
+    probes = len(checks)
     for index, case in enumerate(cases):
         query = str(case.get("query") or "")
-        if not query:
+        if not query.strip():
             continue
         must_include: list[str] = []
         raw_include = case.get("must_include_store_path")
@@ -318,6 +291,8 @@ def _evaluate_retrieval_quality(
             must_exclude = [
                 str(p).strip("/") for p in case["must_exclude_store_paths"] if str(p).strip()
             ]
+        if not (must_include or must_exclude):
+            continue
         k = int(case.get("k") or 5)
         use_pack = bool(
             case.get("use_pack")
@@ -383,13 +358,13 @@ def _evaluate_retrieval_quality(
                 "Fix ranking so the expected store path is in the top-k.",
             )
         )
-    if not checks:
+    if len(checks) == probes:
         checks.append(
             _check(
                 "retrieval_cases_empty",
                 "warn",
                 "low",
-                "Retrieval fixture file existed but contained no usable cases.",
+                "Retrieval untested. The fixture file contained no usable cases.",
                 "Each case needs a query and expected_store_paths or must_include_store_path.",
             )
         )

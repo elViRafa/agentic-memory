@@ -21,8 +21,10 @@ from memory_fabric.storage._candidate import (
 from memory_fabric.storage._candidate import _create_candidate_store as _create_candidate_store
 from memory_fabric.storage._candidate import _diff_memory_roots as _diff_memory_roots
 from memory_fabric.storage._candidate import _is_view_only_delta as _is_view_only_delta
+from memory_fabric.storage._evidence import historical_lead
 from memory_fabric.storage._shared import (
     PRIORITY_ORDER,
+    _has_broken_evidence,
     _index_group_key,
     _is_ignored_local_memory_path,
     _is_steering_file,
@@ -165,21 +167,26 @@ def _compile_consolidated_memory(memory_dir: Path) -> str:
     # then local maps and store files interleaved strictly by priority.
     for path in steering_files:
         section_name, metadata, body, read_warning = _read_memory_path(path)
-        if read_warning:
+        if read_warning or _has_broken_evidence(metadata) or metadata.get("closed_at"):
             continue
+        if successor := str(metadata.get("superseded_by") or "").strip():
+            body = f"Closed by `{successor}`."
         full_text = dump_frontmatter(metadata, body)
         fragments.append(f"<!-- memory-fabric:local/{section_name} -->\n{full_text.strip()}")
 
     for path in sorted(local_files + store_files, key=sort_key):
         section_name, metadata, body, read_warning = _read_memory_path(path)
-        if read_warning:
+        if read_warning or _has_broken_evidence(metadata) or metadata.get("closed_at"):
             continue
+        if successor := str(metadata.get("superseded_by") or "").strip():
+            body = f"Closed by `{successor}`."
         full_text = dump_frontmatter(metadata, body)
         if _is_store_path(memory_dir, path):
             section_key = f"store/{_path_to_store_path(store_root, path)}"
         else:
             section_key = f"local/{section_name}"
-        fragments.append(f"<!-- memory-fabric:{section_key} -->\n{full_text.strip()}")
+        if not historical_lead(section_key, metadata):
+            fragments.append(f"<!-- memory-fabric:{section_key} -->\n{full_text.strip()}")
 
     return "\n\n".join(fragments).strip() + "\n"
 
@@ -228,6 +235,14 @@ def _regenerate_index_root(
                     f"Skipped {path.relative_to(memory_dir)} during index regeneration: {exc}"
                 )
             continue
+        if _is_steering_file(path) and not _steering_context_enabled(path):
+            continue
+        if _has_broken_evidence(metadata):
+            metadata = {**metadata, "summary": "Review required (broken-evidence)."}
+            body = ""
+        elif metadata.get("closed_at") or metadata.get("superseded_by"):
+            metadata = {**metadata, "summary": "Closed."}
+            body = ""
         section = metadata.get("section", path.stem)
         priority = metadata.get("priority", "medium")
         summary = str(metadata.get("summary", "")).replace("|", "\\|")
@@ -278,6 +293,21 @@ def _regenerate_index_root(
                 continue
             checked_files.append(str(sf))
             sp = _path_to_store_path(store_root, sf)
+            if _has_broken_evidence(sf_meta):
+                sf_meta = {"priority": "low", "summary": "Review required (broken-evidence)."}
+                sf_body = ""
+            elif successor := str(sf_meta.get("superseded_by") or "").strip():
+                sf_meta = {"priority": "low", "summary": f"Closed by `{successor}`."}
+                sf_body = ""
+            elif sf_meta.get("closed_at"):
+                sf_meta = {"priority": "low", "summary": "Closed. No successor recorded."}
+                sf_body = ""
+            elif historical_lead(f"store/{sp}", sf_meta):
+                sf_meta = {
+                    "priority": "low",
+                    "summary": "Historical lead (stale). Verify before applying.",
+                }
+                sf_body = ""
             group = _index_group_key(sp)
             if group is None:
                 singles[sp] = (sf_meta, sf_body)
@@ -323,6 +353,7 @@ def _regenerate_index_root(
     else:
         metadata, _body = parse_frontmatter(build_empty_section("index"))
 
+    metadata.pop("evidence_pending_rebuild", None)
     if consolidation_hash is not None:
         metadata["consolidation_hash"] = consolidation_hash
     if contradictions is not None:

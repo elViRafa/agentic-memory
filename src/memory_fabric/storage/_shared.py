@@ -10,13 +10,22 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+import sys
 from collections.abc import Iterable
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
+from memory_fabric.contracts import StoreReference
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.paths import _IGNORED_LOCAL_MEMORY_DIRS as _IGNORED_LOCAL_MEMORY_DIRS
-from memory_fabric.paths import local_memory_dir, memory_store_dir
+from memory_fabric.paths import (
+    LOCAL_MEMORY_DIR,
+    MEMORY_STORE_DIR,
+    local_memory_dir,
+    memory_store_dir,
+)
 
 FRAGMENT_MARKER = re.compile(
     r"^<!-- memory-fabric:([^\s]+)(?: \| [^\r\n]*?)? -->[ \t]*\r?$", re.MULTILINE
@@ -82,19 +91,46 @@ def _validate_store_path(store_path: str) -> list[str]:
 
     Returns a list of validated segments, or raises ValueError.
     """
-    segments = store_path.strip("/").split("/")
+    segments = store_path.split("/")
     if not segments or segments == [""]:
         raise ValueError("store_path must not be empty")
     if len(segments) > 5:
         raise ValueError("store_path must not exceed 5 levels of nesting")
     for seg in segments:
-        if not STORE_PATH_SEGMENT.match(seg):
+        if not STORE_PATH_SEGMENT.fullmatch(seg):
             raise ValueError(
                 f"Invalid store_path segment '{seg}': "
                 "must be lowercase alphanumeric, starting with a letter or digit, "
                 "using only a-z, 0-9, hyphens, and underscores"
             )
     return segments
+
+
+def _is_direct_memory_path(path: Path) -> bool:
+    """Allow a mounted .ai-memory root, but no redirects beneath that root."""
+    # On Windows resolve() can disagree with the original path during concurrent
+    # creation. Inspect each existing component without following the link.
+    try:
+        if LOCAL_MEMORY_DIR not in path.parts:
+            info = path.lstat()
+            return path.resolve() == path and not (stat.S_ISREG(info.st_mode) and info.st_nlink > 1)
+        start = path.parts.index(LOCAL_MEMORY_DIR) + 1
+        current = Path(*path.parts[:start])
+        for part in path.parts[start:]:
+            current /= part
+            info = current.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                return False
+            if stat.S_ISLNK(info.st_mode) or (
+                sys.platform == "win32" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+            ):
+                return False
+    except FileNotFoundError:
+        # A new file or directory can be created beneath the checked parent.
+        return True
+    except (OSError, RuntimeError):
+        return False
+    return True
 
 
 def _resolve_store_file(cwd: str, store_path: str) -> Path:
@@ -106,7 +142,23 @@ def _resolve_store_file(cwd: str, store_path: str) -> Path:
     target_dir = store_root
     for seg in dir_segments:
         target_dir = target_dir / seg
-    return target_dir / filename
+    path = target_dir / filename
+    if not _is_direct_memory_path(path):
+        raise ValueError("Store path crosses a filesystem link")
+    return path
+
+
+def _store_reference(path: Path) -> StoreReference | None:
+    """Build direct-read arguments from the actual file, never from frontmatter or a label."""
+    for root in path.parents:
+        if root.name == MEMORY_STORE_DIR and root.parent.name == LOCAL_MEMORY_DIR:
+            store_path = _path_to_store_path(root, path)
+            try:
+                _validate_store_path(store_path)
+            except ValueError:
+                return None
+            return {"cwd": str(root.parent.parent), "store_path": store_path}
+    return None
 
 
 def _path_to_store_path(store_root: Path, file_path: Path) -> str:
@@ -126,6 +178,50 @@ def _path_to_store_path(store_root: Path, file_path: Path) -> str:
 # surface in the repo — for no navigational gain, since the useful unit there is
 # the day. They are listed once per day instead.
 _COMMITS_STORE_PREFIX = "episodic/commits/"
+
+
+def _has_broken_evidence(metadata: dict[str, Any]) -> bool:
+    """Use only a structured marker, never a copied direct-read banner."""
+    return metadata.get("evidence_pending_rebuild") is True or any(
+        str(metadata.get(field) or "").strip().lower() == "broken-evidence"
+        for field in ("review_status", "evidence_status")
+    )
+
+
+# Derived projection for readers using the existing SQLite status column only.
+_CLOSED_WITHOUT_SUCCESSOR = "closed-without-successor"
+
+
+def _retrieval_status(metadata: dict[str, Any]) -> str:
+    """Project the verifier's exclusion into the existing ranking/index field."""
+    if _has_broken_evidence(metadata):
+        return "broken-evidence"
+    if metadata.get("closed_at") and not str(metadata.get("superseded_by") or "").strip():
+        return _CLOSED_WITHOUT_SUCCESSOR
+    return str(metadata.get("review_status") or "")
+
+
+def _preserve_exclusion(
+    previous: dict[str, Any], metadata: dict[str, Any], warnings: list[str], *, withdrawn: bool
+) -> None:
+    """A rewrite is not evidence verification. Withdrawal requires an explicit empty list."""
+    if not _has_broken_evidence(previous):
+        return
+    if withdrawn:
+        metadata.pop("evidence_status", None)
+        if metadata.get("review_status") == "broken-evidence":
+            metadata.pop("review_status")
+        warnings.append("Evidence withdrawn. The claim has not been verified.")
+        return
+    if str(metadata.get("review_status") or "").strip().lower() in {
+        "",
+        "stale-line",
+        "broken-evidence",
+    }:
+        metadata["review_status"] = "broken-evidence"
+    else:
+        metadata["evidence_status"] = "broken-evidence"
+    warnings.append("Evidence remains excluded pending verification.")
 
 
 def _index_group_key(store_path: str) -> str | None:
@@ -230,6 +326,60 @@ def _safe_parse_for_sort(path: Path) -> tuple[dict[str, Any], str, str | None]:
         return {}, "", str(exc)
 
 
+def _walk_memory_files(
+    memory_dir: Path, *, errors: list[str] | None = None
+) -> Iterable[tuple[str, os.DirEntry[str]]]:
+    """Prune ignored and redirected trees before descent on index and scan paths."""
+    pending = [(str(memory_dir), "")]
+    while pending:
+        directory, relative_dir = pending.pop()
+        prefix = f"{relative_dir}/" if relative_dir else ""
+        is_store_root = os.path.normcase(relative_dir) == "memory-store"
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if os.path.normcase(entry.name) in _IGNORED_LOCAL_MEMORY_DIRS:
+                        continue
+                    try:
+                        if entry.is_symlink() or (
+                            sys.platform == "win32"
+                            and entry.stat(follow_symlinks=False).st_reparse_tag
+                            == stat.IO_REPARSE_TAG_MOUNT_POINT
+                        ):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if not is_store_root or os.path.normcase(entry.name) != "reviews":
+                                pending.append((entry.path, prefix + entry.name))
+                        elif os.path.normcase(entry.name) != "consolidated_memory.md" and fnmatch(
+                            entry.name, "*.md"
+                        ):
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if (
+                                not relative_dir
+                                and os.path.normcase(entry.name) == "reviews.md"
+                                and (
+                                    not _is_direct_memory_path(Path(entry.path))
+                                    or _is_generated_review_map(memory_dir, Path(entry.path))
+                                )
+                            ):
+                                continue
+                            yield prefix + entry.name, entry
+                    except OSError as exc:
+                        if errors is not None:
+                            errors.append(f"Could not inspect {entry.path}: {exc}")
+        except OSError as exc:
+            if errors is not None:
+                errors.append(f"Could not enumerate {directory}: {exc}")
+
+
+def _searchable_paths(root: Path) -> Iterable[Path]:
+    """Stream eligible names. Recheck file links before reading a body."""
+    for relpath, entry in _walk_memory_files(root):
+        if os.path.normcase(relpath) != os.path.normcase("memory-store/index.md"):
+            yield Path(entry.path)
+
+
 def _iter_markdown_files(root: Path) -> Iterable[Path]:
     if not root.exists():
         return []
@@ -237,17 +387,17 @@ def _iter_markdown_files(root: Path) -> Iterable[Path]:
 
 
 def _is_generated_review_map(memory_dir: Path, path: Path) -> bool:
-    return path.name == "reviews.md" and path.parent == memory_dir and _is_generated_file(path)
+    return path == memory_dir / "reviews.md" and _is_generated_file(path)
 
 
 def _is_ignored_local_memory_path(
     memory_dir: Path, path: Path, *, include_legacy_reviews: bool = False
 ) -> bool:
     try:
-        relative_parts = path.relative_to(memory_dir).parts
+        relative_parts = tuple(os.path.normcase(p) for p in path.relative_to(memory_dir).parts)
     except ValueError:
         return False
-    if path.name == "consolidated_memory.md":
+    if os.path.normcase(path.name) == "consolidated_memory.md":
         return True
     return bool(_IGNORED_LOCAL_MEMORY_DIRS.intersection(relative_parts)) or (
         not include_legacy_reviews

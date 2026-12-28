@@ -1,3 +1,32 @@
+## 2026-12-28 07:55 - Bump derived index schema to v7 and harden view invalidation
+
+**What was implemented:**
+- Upgraded the derived SQLite frontmatter index `SCHEMA_VERSION` from `6` to `7` so upgrading from `19cd09c` / `857ee4e` automatically re-projects all existing rows (`broken-evidence`, `closed-without-successor`) in place on first open without wiping cached semantic embeddings.
+- Hardened `_invalidate_views` in `verify.py` to handle frontmatter ending at EOF (`\n---`) cleanly and catch `ValueError` alongside `(OSError, UnicodeDecodeError, FrontmatterError)` so malformed views degrade safely with `ok=False` and a warning instead of crashing.
+- Updated `README.md` upgrade documentation to reflect automatic v7 index migration while preserving the coordinated single-build upgrade warning and manual `delete_index('.')` recovery instructions.
+
+**Core files affected:**
+- `src/memory_fabric/storage/index.py` — Bumped `SCHEMA_VERSION = 7`; extended `_migrate_index` to migrate v3–v6 via `UPDATE files SET rank_body_offset = NULL` (avoiding `ON DELETE CASCADE` on `embeddings`).
+- `src/memory_fabric/storage/verify.py` — Handled EOF `\n---` delimiter and caught `ValueError` in `_invalidate_views`.
+- `README.md` — Documented automatic schema v7 re-projection in Upgrade and rollback.
+- `src/memory_fabric/storage/_shared.py` — Switched Windows reparse-tag guards from `os.name == "nt"` to `sys.platform == "win32"` for Linux `mypy` narrowing.
+- `tests/test_acceptance.py` — Added 4 regression tests for v6→v7 re-projection, warm embedding preservation, interrupted migration recovery, and EOF/malformed view invalidation.
+
+**Key changes:**
+- Migrating `files` uses `rank_body_offset = NULL` rather than `DELETE FROM files`, preserving warm rows in `embeddings` (`ON DELETE CASCADE`) and keeping partial migrations resumable on retry.
+- Older v6 builds opening a v7 index return `None` from `_open` and fall back without mutating the v7 database.
+- `_invalidate_views` now handles `\n---` at EOF and raises `FrontmatterError` (caught and reported) when closing delimiters are missing.
+
+**Status & Testing:**
+- Windows isolated venv (Python 3.14.0, `mcp==2.4.1`, `pytest==9.2.0`): `766 passed, 11 skipped, 275 subtests passed` (`0` failed; skips are 2 Windows symlinks, 1 opt-in Codex CLI, 8 missing `rg`).
+- `ai-memory verify --no-mark`: `ok: True` (11 files, 29 resolved, 0 broken).
+- `ruff check .`, `ruff format --check .` (155 files), `mypy --platform linux` / `--platform win32 src/memory_fabric` (99 files), and `git diff --check` all passed.
+- GitHub Actions Draft PR #4 initial run passed 13/14 jobs (all 12 OS/Python matrix jobs including all 3 native Linux symlink tests with 0 skips, plus `memory-drift`, 87.81% / 87.53% coverage); fixed the sole Linux `mypy` failure (`os.name == "nt"` → `sys.platform == "win32"` in `_shared.py`).
+
+**Notes / Next steps (optional):**
+- Package version remains `1.8.1` for Gate 1; `1.9.0` bump is deferred to the post-merge Gate 2 release PR.
+- Mixed-version Markdown readers/writers remain unsafe; coordinated single-build upgrades are still required across all clients.
+
 ## 2026-06-22 09:35 - Mandatory Session-End Journaling Instructions
 
 **What was implemented:**

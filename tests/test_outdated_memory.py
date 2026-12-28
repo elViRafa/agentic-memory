@@ -5,17 +5,22 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from memory_fabric.frontmatter import dump_frontmatter, parse_frontmatter
 from memory_fabric.storage import (
     context_for_task,
     initialize_memory_fabric,
+    keyword_search,
     read_memory_store,
+    rollback,
     write_memory_store,
     write_session_journal,
 )
 from memory_fabric.storage import dream as _async_dream
+from memory_fabric.storage._dream_lifecycle import _update_candidate_lifecycle
 from memory_fabric.storage.close import (
     can_close,
     can_close_by_valid_time,
@@ -24,7 +29,11 @@ from memory_fabric.storage.close import (
 )
 from memory_fabric.storage.contradictions import Contradiction
 from memory_fabric.storage.ranking import blended_score
-from memory_fabric.storage.review import promote_review, queue_contradiction_reviews
+from memory_fabric.storage.review import (
+    list_pending_reviews,
+    promote_review,
+    queue_contradiction_reviews,
+)
 
 
 def dream(*args, **kwargs):
@@ -43,6 +52,7 @@ def _write_store(
     valid_from: str | None = None,
     role: str | None = None,
     title: str | None = None,
+    tags: list[str] | None = None,
 ) -> Path:
     root = Path(temp) / ".ai-memory" / "memory-store"
     parts = store_path.split("/")
@@ -54,7 +64,7 @@ def _write_store(
         "title": display,
         "summary": f"{display} — standing memory.",
         "priority": priority,
-        "tags": ["test"],
+        "tags": ["test"] if tags is None else tags,
         "schema_version": "1.3",
         "last_updated": last_updated,
     }
@@ -72,6 +82,95 @@ def _write_store(
 
 
 class OutdatedMemoryFieldTests(unittest.TestCase):
+    def test_candidate_aging_only_owns_blank_and_stale_status(self) -> None:
+        now = datetime(2026, 12, 23, tzinfo=UTC)
+        successor = "decisions/replacement"
+        with tempfile.TemporaryDirectory() as temp:
+            expected = {}
+            for section in ("decisions", "fine-tuning"):
+                for days in (29, 30, 31):
+                    for link in (None, successor):
+                        for status in (None, "stale", "current", "pending", "broken-evidence"):
+                            key = f"{section}/day-{days}-{bool(link)}-{status}".lower()
+                            path = _write_store(
+                                temp,
+                                key,
+                                "Boundary control.",
+                                last_updated=(now - timedelta(days=days)).isoformat(),
+                                review_status=status,
+                                superseded_by=link,
+                            )
+                            wanted = status
+                            if not link and status in (None, "stale"):
+                                wanted = (
+                                    "stale" if section == "fine-tuning" and days == 31 else None
+                                )
+                            expected[path] = (wanted, link)
+
+            with patch("memory_fabric.storage._dream_lifecycle.datetime", wraps=datetime) as clock:
+                clock.now.return_value = now
+                for run in range(2):
+                    warnings: list[str] = []
+                    _update_candidate_lifecycle(Path(temp) / ".ai-memory", warnings)
+                    for path, state in expected.items():
+                        with self.subTest(run=run, path=path.name):
+                            meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+                            self.assertEqual(
+                                (meta.get("review_status"), meta.get("superseded_by")), state
+                            )
+                    if run:
+                        self.assertEqual(warnings, [])
+
+    def test_dream_aging_preserves_queue_and_evidence_through_rollback(self) -> None:
+        settled = ("promoted", "dropped", "discarded", "consolidated")
+        statuses = (
+            "pending",
+            "needs-review",
+            "broken-evidence",
+            "stale-line",
+            "current",
+            "custom",
+            *settled,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            initialize_memory_fabric(temp)
+            paths = {}
+            for name in (*statuses, "control", "linked"):
+                paths[name] = _write_store(
+                    temp,
+                    f"fine-tuning/{name}",
+                    f"Orchidroute guidance for {name}.",
+                    last_updated="2020-01-01T00:00:00Z",
+                    review_status=name if name in statuses else None,
+                    superseded_by="fine-tuning/current" if name == "linked" else None,
+                    tags=["needs-review"] if name in settled else [],
+                )
+            original = {name: path.read_bytes() for name, path in paths.items()}
+            for run in range(2):
+                result = dream(temp, mode="light", apply=True, ignore_cooldown=True)
+                if run == 0:
+                    snapshot = result["snapshot"]
+                    self.assertTrue(snapshot)
+                pending = {e["store_path"] for e in list_pending_reviews(temp)["entries"]}
+                self.assertEqual(pending, {"fine-tuning/pending", "fine-tuning/needs-review"})
+                hits = {
+                    hit["section"] for hit in keyword_search(temp, "orchidroute", max_results=50)
+                }
+                self.assertIn("store:fine-tuning/control", hits)
+                self.assertNotIn("store:fine-tuning/broken-evidence", hits)
+                for name, path in paths.items():
+                    meta, _ = parse_frontmatter(path.read_text(encoding="utf-8"))
+                    if name == "linked":
+                        self.assertEqual(meta.get("superseded_by"), "fine-tuning/current")
+                        self.assertNotIn("review_status", meta)
+                    else:
+                        self.assertEqual(
+                            meta.get("review_status"), "stale" if name == "control" else name
+                        )
+
+            self.assertTrue(rollback(temp, snapshot)["changed"])
+            self.assertEqual({name: path.read_bytes() for name, path in paths.items()}, original)
+
     def test_old_lab_only_decision_still_packs(self) -> None:
         """tcc lab-only rule, 94 days untouched, still in a current pack."""
         with tempfile.TemporaryDirectory() as temp:

@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from memory_fabric.contracts import EvalCategory, EvalCheck, EvalResult
+from memory_fabric.contracts import EvalCategory, EvalCheck, EvalCoverage, EvalResult
 from memory_fabric.frontmatter import FrontmatterError, parse_frontmatter
 from memory_fabric.security import redact_secrets
 from memory_fabric.storage._shared import _is_ignored_local_memory_path, _is_store_path
@@ -45,7 +45,20 @@ SECRETS_MARKER = "[REDACTED_SECRET]"
 
 
 def _category(name: str, weight: int, checks: list[EvalCheck]) -> EvalCategory:
-    score = 100 if not checks else round(sum(_check_score(check) for check in checks) / len(checks))
+    # Coverage gaps and count-only advisories are neither passes nor scored failures.
+    scored = [
+        c
+        for c in checks
+        if c["id"]
+        not in {
+            "retrieval_fixtures_absent",
+            "retrieval_cases_empty",
+            "evidence_skipped",
+            "evidence_untested",
+        }
+        and not (c["id"] == "priority_inflation" and c["status"] == "warn")
+    ]
+    score = 100 if not scored else round(sum(_check_score(c) for c in scored) / len(scored))
     return {
         "name": name,
         "score": score,
@@ -55,19 +68,43 @@ def _category(name: str, weight: int, checks: list[EvalCheck]) -> EvalCategory:
     }
 
 
-# High-severity checks that must keep the composite off ``pass`` even when
-# the weighted mean of hundreds of metadata checks still looks green.
-_COMPOSITE_BLOCKING_GATES = frozenset({"priority_inflation"})
-
-
-def _blocking_gates_triggered(categories: list[EvalCategory]) -> bool:
+def _findings(
+    categories: list[EvalCategory],
+) -> tuple[list[EvalCheck], list[EvalCheck], EvalCoverage]:
+    blockers: list[EvalCheck] = []
+    advisories: list[EvalCheck] = []
+    coverage: EvalCoverage = {
+        "evidence": {"resolved": 0, "broken": 0, "skipped": 0, "untested": 0},
+        "retrieval": {"status": "untested", "passed": 0, "failed": 0},
+    }
+    retrieval = coverage["retrieval"]
     for category in categories:
-        for check in category.get("checks") or []:
-            if check.get("id") not in _COMPOSITE_BLOCKING_GATES:
+        if "evidence_counts" in category:
+            coverage["evidence"] = category["evidence_counts"]
+        for check in category["checks"]:
+            name = check["id"]
+            fixture = name.startswith(("retrieval_case_", "retrieval_pack_case_"))
+            if fixture:
+                if check["status"] == "pass":
+                    retrieval["passed"] += 1
+                elif check["status"] == "fail":
+                    retrieval["failed"] += 1
+            if check["status"] == "pass":
                 continue
-            if check.get("status") in {"fail", "warn"} and check.get("severity") == "high":
-                return True
-    return False
+            required = (
+                fixture
+                or name in {"priority_inflation", "live_posture_pack_probe"}
+                or name.endswith(("_evidence_broken", "_secret_like_content"))
+            )
+            if required and check["status"] == "fail":
+                blockers.append(check)
+            else:
+                advisories.append(check)
+    if retrieval["failed"]:
+        retrieval["status"] = "fail"
+    elif retrieval["passed"]:
+        retrieval["status"] = "pass"
+    return blockers, advisories, coverage
 
 
 def _memory_result(
@@ -82,15 +119,29 @@ def _memory_result(
 ) -> EvalResult:
     score = _weighted_score(categories, MEMORY_WEIGHTS)
     status = _score_status(score)
-    if _blocking_gates_triggered(categories) and status == "pass":
+    blockers, advisories, coverage = _findings(categories)
+    if status == "fail":
+        blockers.append(
+            _check(
+                "score_below_threshold",
+                "fail",
+                "high",
+                f"Score {score} is below 60.",
+                "Review failed checks and warnings.",
+            )
+        )
+    if blockers:
         status = "fail"
     return {
         "kind": "memory",
         "generated_at": generated_at,
         "cwd": str(cwd),
         "memory_dir": str(memory_dir),
-        "score": score,
         "status": status,
+        "blocking_reasons": blockers,
+        "advisories": advisories,
+        "coverage": coverage,
+        "score": score,
         "categories": categories,
         "recommendations": _recommendations_from_categories(categories),
         "report_paths": report_paths,

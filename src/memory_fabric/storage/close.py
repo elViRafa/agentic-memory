@@ -16,7 +16,13 @@ from typing import Any
 from memory_fabric.diary.roles import classify_role
 from memory_fabric.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from memory_fabric.locking import locked_file
-from memory_fabric.storage._shared import _iter_markdown_files, _validate_store_path
+from memory_fabric.storage._shared import (
+    _has_broken_evidence,
+    _is_direct_memory_path,
+    _iter_markdown_files,
+    _retrieval_status,
+    _validate_store_path,
+)
 from memory_fabric.templates import now_iso
 
 # Higher number = more entrenched. A writer may close only a target whose
@@ -217,7 +223,7 @@ def close_store_file(
     """Close an existing memory once while preserving its content and edit clock."""
     segments = _validate_store_path(target_store_path)
     path = store_root.joinpath(*segments[:-1], f"{segments[-1]}.md")
-    if not path.is_file() or path.is_symlink():
+    if not _is_direct_memory_path(path) or not path.is_file():
         return False
     with locked_file(path):
         try:
@@ -260,7 +266,10 @@ def clear_age_only_stale_on_standing(
             metadata, body = parse_frontmatter(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, FrontmatterError):
             continue
-        if str(metadata.get("review_status") or "").strip().lower() != "stale":
+        if (
+            _has_broken_evidence(metadata)
+            or str(metadata.get("review_status") or "").strip().lower() != "stale"
+        ):
             continue
         if str(metadata.get("superseded_by") or "").strip():
             continue
@@ -293,7 +302,7 @@ def is_closed_metadata(metadata: dict[str, Any] | None) -> bool:
         return True
     if str(meta.get("closed_at") or "").strip():
         return True
-    status = str(meta.get("review_status") or "").strip().lower()
+    status = _retrieval_status(meta).strip().lower()
     return status in {"stale", "broken-evidence"}
 
 
@@ -302,8 +311,8 @@ def closed_by_line(metadata: dict[str, Any] | None) -> str:
     successor = str(meta.get("superseded_by") or "").strip()
     if successor:
         return f"Closed by `{successor}`."
-    status = str(meta.get("review_status") or "").strip().lower()
-    if status:
+    status = _retrieval_status(meta).strip().lower()
+    if status in {"stale", "broken-evidence"}:
         return f"Closed ({status})."
     if str(meta.get("closed_at") or "").strip():
         return "Closed."

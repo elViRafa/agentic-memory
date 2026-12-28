@@ -215,6 +215,38 @@ If `.ai-memory/` exists, reports are saved under ignored local files:
 
 If `.ai-memory/` does not exist yet, eval prints a pre-init report only and creates no files.
 
+### Reading a memory evaluation
+
+Use `status` for automation. The CLI exits 1 for `fail` and 0 for `pass` or `warn`.
+The rounded score summarizes weighted checks. A score of 100 can still fail.
+The console and saved report show the decision and its reasons before the score.
+JSON and `evaluate_memory_fabric_tool` keep the existing fields and add these fields.
+
+- `blocking_reasons` lists checks that force failure. A single broken citation,
+  failed required keyword or pack case, failed live posture check, or likely
+  secret blocks regardless of store size. Scores below 60 also block.
+- `advisories` lists other findings. Each finding uses the existing check
+  fields, including `id`, `message` and `recommendation`. A check's own
+  status describes that check. Its placement determines whether it independently blocks.
+- `coverage.evidence` counts individual references. A resolved target exists.
+  A stale line on an existing target adds an advisory. Broken targets failed
+  verification. Unsupported links and unknown repository aliases are skipped.
+  Checks that could not run, such as a Git invocation error, are untested.
+  Zero references, partial verification and stale lines never earn
+  `evidence_all_resolved`. The verifier's `checked_files` still counts files.
+- `coverage.retrieval` gives `passed` and `failed` fixture counts and a
+  `status` of `pass`, `fail` or `untested`. Missing or unusable fixtures
+  are advisory at any store size. Automatic probes do not count as fixtures.
+
+In a store of at least eight notes, a high-priority share of 50% or more
+still blocks. A count of 24 or more on its own is advisory. To make the count
+block too, use `ai-memory eval --strict-priority-count` or pass
+`strict_priority_count=true` to `evaluate_memory_fabric_tool`. For example,
+31 high-priority notes out of 149 trigger only an advisory by default.
+Strict mode changes this count rule alone. Coverage gaps and count-only
+advisories do not contribute to the score.
+
+
 ### 4. Query memory
 
 ```sh
@@ -279,7 +311,8 @@ entry, leaving everything else in the file untouched.
 | `initialize_memory_fabric_tool` | Create `.ai-memory/` scaffolding in a project |
 | `read_combined_context_tool` | Load Tier 0 directives + prioritized memory within token budget |
 | `read_section_tool` | Read a single memory section by name |
-| `keyword_search_tool` | Search memory with ripgrep or Python fallback |
+| `keyword_search_tool` | Search indexed memory with ripgrep or Python fallback |
+| `context_for_task_tool` | Pack task evidence and report read references and budget guidance |
 | `write_local_memory_tool` | Update steering sections (`framework-rules`, `ubiquitous-language`) only. Writing facts or root maps is **rejected** (store-first) — root maps are generated from `memory-store/`; use `write_memory_store_tool` |
 | `propose_memory_patch_tool` | Preview proposed memory changes without applying |
 | `dream_tool` | Run memory maintenance / consolidation (--mode light|deep) |
@@ -295,6 +328,129 @@ entry, leaving everything else in the file untouched.
 | `write_failure_memory_tool` | Record an error → fix pair; repeat occurrences of the same error accumulate onto one entry |
 
 ---
+
+### Read a search hit or task passage
+
+Granular search hits keep their `store:topic/deploy` label and include `cwd` and
+`store_path`. In task results, look up the existing section label in
+`store_references`. For example, the value at `store_references["store/topic/deploy"]`
+can go straight to `read_memory_store_tool`.
+
+```json
+{"cwd": "/work/example", "store_path": "topic/deploy"}
+```
+
+Use both fields together. With opt-in linked recall, the same semantic path can
+exist in two projects. A literal `store/` directory can also exist. Direct reads
+prefer the exact path and preserve the close notice on superseded notes.
+Display labels never redirect writes.
+
+### Choose a replacement for a missing read
+
+```sh
+ai-memory --cwd /work/example --json store read topic/deploys
+```
+
+```json
+{
+  "code": "memory_store_not_found",
+  "message": "Memory store file not found: topic/deploys",
+  "suggestions": ["topic/deploy"],
+  "retry_from": "topic/deploys"
+}
+```
+
+The CLI exits 1. Without `--json`, it prints the error and choices on stderr.
+MCP keeps `isError: true` and carries the JSON in the error text after any SDK
+prefix. Suggestions use current notes in the requested project only. Exact
+names rank ahead of similar names, with at most three choices. An unrelated
+path can have no suggestions.
+
+After choosing a replacement, use the same project and supply both paths.
+
+```sh
+ai-memory --cwd /work/example store read topic/deploy --retry-from topic/deploys
+```
+
+```json
+{"cwd": "/work/example", "store_path": "topic/deploy", "retry_from": "topic/deploys"}
+```
+
+The reader verifies that the original is still missing and that the selection is
+still a suggestion. It rejects stale selections. An ordinary successful read
+without `retry_from` remains valid and does not count as a recovery.
+
+### Retry a task with more room
+
+`ai-memory retrieve` and `context_for_task_tool` report `mandatory_steering_tokens`
+for the complete always-on text. Required steering stays intact even when it
+exceeds the request. A `budget_limited` result includes `suggested_retry_budget`.
+Repeat the same request with that value as `--max-tokens` or MCP `max_tokens`.
+The packer checks the first eligible passage against the new per-file cap and
+total budget. The estimate assumes unchanged files and settings. A `no_match`
+result has no retry recommendation.
+
+`matched` means at least one current passage fit. The first eligible passage
+can be a different note from the one needed, or a historical lead when no
+current candidate qualified. Check the canonical reference, the text of the
+excerpt and any supplementary passages. A larger budget can fit another
+ranked source. It cannot retrieve a source that did not qualify.
+
+With Field Diary consent, `diary analyze` reports `signals.retrieval_counts`
+per project and in the rollup. It counts direct reads, failures, missing reads,
+verified recoveries, budget limits and genuine misses. These counters contain
+no paths or queries. A recovery counts a successful verified retry, even if a
+different process made the initial request.
+
+### Verification and review ownership
+
+Read-only evaluation reports citation failures without changing eligibility.
+Applied verification still uses `review_status: broken-evidence` on unreviewed
+notes. When an owner review already occupies that field, verification records
+`evidence_status: broken-evidence` separately. Either marker excludes guidance.
+Direct reads remain available for inspection. Promotion carries citations
+and rejects marked sources and retired or conflicting destinations. A closure
+timestamp without a successor yields a historical pointer.
+
+Resolve the citations and run `ai-memory verify --apply` to clear an exclusion.
+Missing, malformed and skipped checks cannot establish recovery. An explicit
+`evidence: []` in frontmatter withdraws citations and does not validate a claim.
+Applied verification marks affected existing generated views
+`evidence_pending_rebuild: true` and retries incomplete invalidation on later
+applied checks. An affected map can temporarily hide unrelated entries. If the
+map also has manual edits, Dream leaves it withheld and warns. Review the edits
+against the source notes, preserve approved additions in separate store entries
+and reconcile the map before rebuilding. Never copy the old map into guidance.
+Verification cannot retroactively identify obsolete claims copied into prose.
+Generated maps keep navigation labels for stale historical leads. Task packs
+can include those labeled leads alongside current results.
+
+### Upgrade and rollback
+
+Use one build for every reader and writer of a shared store. Old readers can
+ignore exclusions. Old writers can erase owner decisions or republish claims.
+Check executable paths and installed code as well as versions, since multiple
+development builds may report the same version.
+
+1. Pause clients, scheduled jobs and hooks. Save a complete restorable baseline
+   of the store, source revision, configuration and installations.
+2. Upgrade CLI, MCP servers and library consumers together. Restart long-lived
+   processes. On first open, the derived SQLite index automatically migrates to
+   schema v7 and re-projects existing rows in place (preserving cached
+   embeddings). For forced rebuilds or rollback recovery with clients stopped,
+   run
+   `python -c "from memory_fabric.storage.index import delete_index; delete_index('.')"`.
+   The next indexed request repopulates it.
+3. Inspect `ai-memory verify`, then apply reviewed findings. Resolve unreadable
+   paths and retry any interrupted run. Preview Dream before applying it.
+   Inspect generated maps and both startup modes, then recheck known queries,
+   exclusions and owner decisions before reopening access.
+4. If any older writer runs, pause again and compare owner state with the
+   baseline. A rebuild cannot recover a lost decision. To downgrade, reconcile
+   intervening work and restore a complete compatible baseline, including
+   removal of later additions. A Dream rollback overlays snapshot files and
+   can leave newer files in place. Recheck evidence and keep unsafe readers
+   offline until the restored data passes review.
 
 ## Agent instructions and compatibility
 
@@ -561,6 +717,20 @@ that needs a human, so it's safe to run on a whole conflicted merge.
 
 **Self-verifying citations.** Use `ai-memory verify --apply` to stamp or clear
 `broken-evidence` and `stale-line` review markers based on the current citations.
+
+Evaluation and `verify --check` report findings without changing eligibility.
+A replacement that omits `evidence` inherits the citations. If they were marked
+broken, editing the note or changing the citations keeps it excluded until
+a complete applied check clears the marker. Use an explicit `evidence: []`
+only when intentionally withdrawing all citations. Withdrawal does not verify a claim.
+Direct reads remain available for inspection. A closure line in the returned text
+is for display and does not establish review state.
+
+After changing verification state, preview Dream and review the regenerated
+maps and indexes before applying them. Older generated summaries can remain
+visible until rebuilt. Newly generated views retain navigation to marked notes
+without copying their claims. Check every delivered passage, including secondary
+results, against outstanding verification findings before using it as guidance.
 
 ---
 

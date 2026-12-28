@@ -11,7 +11,13 @@ from memory_fabric._digest import digest_memory as digest_memory
 from memory_fabric._digest import write_view_output as write_view_output
 from memory_fabric.paths import local_memory_dir
 from memory_fabric.storage._evidence import evidence_state
-from memory_fabric.storage._shared import _is_searchable_memory_path, _iter_markdown_files
+from memory_fabric.storage._shared import (
+    _has_broken_evidence,
+    _is_direct_memory_path,
+    _is_searchable_memory_path,
+    _iter_markdown_files,
+    _retrieval_status,
+)
 from memory_fabric.storage.hygiene import is_posture_path
 
 
@@ -20,7 +26,7 @@ def _entries(memory: Path) -> Iterator[_Entry]:
     paths = (
         (path, path.relative_to(store).with_suffix("").as_posix())
         for path in _iter_markdown_files(store)
-        if not path.is_symlink() and _is_searchable_memory_path(memory, path)
+        if _is_direct_memory_path(path) and _is_searchable_memory_path(memory, path)
     )
     return _read_entries(paths)
 
@@ -40,7 +46,7 @@ def _postures(entries: list[_Entry]) -> str:
         and not entry.metadata.get("closed_at")
         and evidence_state(
             f"store/{entry.key}",
-            str(entry.metadata.get("review_status") or ""),
+            _retrieval_status(entry.metadata),
             entry.successor,
             "posture",
         )
@@ -51,10 +57,18 @@ def _postures(entries: list[_Entry]) -> str:
 def _maps(memory: Path) -> str:
     maps = []
     for path in sorted(memory.glob("*.md")):
-        if path.is_symlink() or path.stem in {"index", "reviews", "consolidated_memory"}:
+        if not _is_direct_memory_path(path) or path.stem in {
+            "index",
+            "reviews",
+            "consolidated_memory",
+        }:
             continue
         entry = _read_entry(path, path.stem)
-        if entry is not None and entry.metadata.get("generated_from"):
+        if (
+            entry is not None
+            and entry.metadata.get("generated_from")
+            and not _has_broken_evidence(entry.metadata)
+        ):
             maps.append(_details(entry))
     return "\n".join(maps)
 

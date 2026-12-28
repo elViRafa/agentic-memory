@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from memory_fabric.contracts import ContextBundle
+from memory_fabric.contracts import ContextBundle, StoreReference
 from memory_fabric.diary.roles import classify_role
 from memory_fabric.frontmatter import FrontmatterError, parse_frontmatter
 from memory_fabric.paths import local_memory_dir, project_root
@@ -25,14 +25,17 @@ from memory_fabric.storage._evidence import (
     topical_match,
 )
 from memory_fabric.storage._shared import (
-    _is_ignored_local_memory_path,
+    _is_direct_memory_path,
     _is_steering_file,
-    _iter_markdown_files,
     _read_memory_path,
+    _retrieval_status,
+    _searchable_paths,
+    _store_reference,
     estimate_tokens,
 )
 from memory_fabric.storage.close import role_for_section_key
 from memory_fabric.storage.context import (
+    _assemble_fragments,
     _collect_sections_from_index,
     _file_share_cap_tokens,
     _format_fragment,
@@ -89,21 +92,29 @@ def context_for_task(
         ranked.sort(key=lambda item: (item["state"] == "current", item["score"]), reverse=True)
     cap = _file_share_cap_tokens(max_tokens)
     delivered: list[_TaskFragment] = []
-    eligible = False
+    references: dict[str, StoreReference] = {}
+    first_eligible = None
 
     for item in ranked:
-        if len(delivered) >= top_k and eligible:
+        if len(delivered) >= top_k:
             break
-        fragment, has_evidence = _task_fragment(item, terms, cap, warnings)
-        eligible |= has_evidence
-        if fragment is None or len(delivered) >= top_k:
+        source = _load_task_source(item, warnings)
+        if source is None:
             continue
-        proposed_text = "\n\n".join([*steering, *(part.text for part in delivered), fragment.text])
-        if estimate_tokens(proposed_text + "\n") <= max_tokens:
+        fragment, has_evidence = _task_fragment(source, terms, cap)
+        if has_evidence and first_eligible is None:
+            first_eligible = source
+        if fragment is None:
+            continue
+        proposed = [*steering, *(part.text for part in delivered), fragment.text]
+        if estimate_tokens(_assemble_fragments(proposed)) <= max_tokens:
             delivered.append(fragment)
+            if reference := _store_reference(item["path"]):
+                references[fragment.key] = reference
 
     fragments = [*steering, *(fragment.text for fragment in delivered)]
-    text = "\n\n".join(fragments) + ("\n" if fragments else "")
+    text = _assemble_fragments(fragments)
+    steering_tokens = estimate_tokens(_assemble_fragments(steering))
     included = [*steering_keys, *(fragment.key for fragment in delivered)]
     included_keys = set(included)
     priority_by_key = {
@@ -118,6 +129,8 @@ def context_for_task(
     bundle: ContextBundle = {
         "text": text,
         "included_sections": included,
+        "store_references": references,
+        "mandatory_steering_tokens": steering_tokens,
         "omitted_sections": [key for key in priority_by_key if key not in included_keys],
         "token_budget": max_tokens,
         "estimated_tokens": estimate_tokens(text),
@@ -129,8 +142,15 @@ def context_for_task(
             bundle["retrieval_status"] = "matched"
         elif delivered:
             bundle["retrieval_status"] = "historical_only"
-        elif eligible:
+        elif first_eligible is not None:
             bundle["retrieval_status"] = "budget_limited"
+            retry = _retry_budget(first_eligible, terms, steering, steering_tokens, max_tokens)
+            bundle["suggested_retry_budget"] = retry
+            warnings.append(
+                f"Mandatory steering costs {steering_tokens} tokens. "
+                f"Retry with max_tokens={retry} for the first eligible passage. "
+                "A match can be a different note. Check the reference and passage."
+            )
         else:
             bundle["retrieval_status"] = "no_match"
 
@@ -152,11 +172,7 @@ def _task_candidates(
     if indexed is not None:
         return [item for item in indexed if classify_role(item["key"]) != "map"], True
 
-    paths = (
-        path
-        for path in _iter_markdown_files(memory_dir)
-        if not _is_ignored_local_memory_path(memory_dir, path)
-    )
+    paths = sorted(_searchable_paths(memory_dir))
     return _scan_task_candidates(paths, warnings), False
 
 
@@ -164,7 +180,7 @@ def _scan_task_candidates(paths: Iterable[Path], warnings: list[str]) -> list[di
     candidates = []
     seen: set[str] = set()
     for path in paths:
-        if _is_steering_file(path):
+        if not _is_direct_memory_path(path) or _is_steering_file(path):
             continue
         section, metadata, body, warning = _read_memory_path(path)
         if warning:
@@ -193,7 +209,7 @@ def _lifecycle(key: str, metadata: dict[str, Any]) -> tuple[EvidenceState, str]:
     successor = str(metadata.get("superseded_by") or "").strip()
     return evidence_state(
         key,
-        str(metadata.get("review_status") or ""),
+        _retrieval_status(metadata),
         successor,
         str(metadata.get("role") or ""),
     ), successor
@@ -268,26 +284,59 @@ def _rank_candidates(
     )
 
 
-def _task_fragment(
-    item: dict[str, Any], terms: list[str], cap: int, warnings: list[str]
-) -> tuple[_TaskFragment | None, bool]:
-    key = item["key"]
+@dataclass(frozen=True)
+class _TaskSource:
+    item: dict[str, Any]
+    metadata: dict[str, Any]
+    body: str
+    first_line: int
+
+
+def _load_task_source(item: dict[str, Any], warnings: list[str]) -> _TaskSource | None:
+    path = item["path"]
     try:
-        raw = item["path"].read_text(encoding="utf-8")
+        if not _is_direct_memory_path(path):
+            return None
+        raw = path.read_text(encoding="utf-8")
         metadata, body = parse_frontmatter(raw)
     except (OSError, UnicodeDecodeError, FrontmatterError) as exc:
-        warnings.append(f"{item['path']}: {exc}")
-        return None, False
+        warnings.append(f"{path}: {exc}")
+        return None
+    if _lifecycle(item["key"], metadata)[0] != item["state"]:
+        return None
+    return _TaskSource(item, metadata, body, raw[: len(raw) - len(body)].count("\n"))
 
-    state, successor = _lifecycle(key, metadata)
-    if state != item["state"]:
-        return None, False
 
+def _retry_budget(
+    source: _TaskSource, terms: list[str], steering: list[str], steering_tokens: int, requested: int
+) -> int:
+    # Raising the budget also grows the per-file cap and may replace an excerpt
+    # with a full note. Re-render the same eligible source without extra IO or events.
+    budget = max(requested + 1, steering_tokens + 64)
+    while True:
+        fragment, _ = _task_fragment(source, terms, _file_share_cap_tokens(budget))
+        if fragment is not None:
+            cost = estimate_tokens(_assemble_fragments([*steering, fragment.text]))
+            if cost <= budget:
+                return budget
+            budget = max(cost, budget + budget // 4)
+        else:
+            budget *= 2
+
+
+def _task_fragment(
+    note: _TaskSource, terms: list[str], cap: int
+) -> tuple[_TaskFragment | None, bool]:
+    item, metadata, body = note.item, note.metadata, note.body
+    state = item["state"]
+    successor = str(metadata.get("superseded_by") or "").strip()
     key = _display_key(item)
     source = item.get("source", "")
     label = f"{source}\n\n" if source else ""
     if state == "closed":
-        text = f"Historical lead (closed). `{key}` closed by `{successor}`."
+        text = f"Historical lead (closed). `{key}` " + (
+            f"closed by `{successor}`." if successor else "closed without a recorded successor."
+        )
         fragment = _format_fragment(key, text, metadata)
         if estimate_tokens(fragment) > cap:
             return None, True
@@ -310,7 +359,7 @@ def _task_fragment(
         return _TaskFragment(key, fragment, state), True
 
     # Account for the source line before choosing how much of the passage fits.
-    first_line = raw[: len(raw) - len(body)].count("\n")
+    first_line = note.first_line
     char_limit = 3 * cap + 2 - len(_format_fragment(key, "", metadata)) - 1
     number, passage = query_passage(body, terms, char_limit, reference=item["reference"])
     source = f"{label}Source: `{key}`, line {first_line + number}.\n\n"
