@@ -36,7 +36,7 @@ from memory_fabric.storage._shared import (
 )
 from memory_fabric.storage.ranking import tokenize
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -155,12 +155,17 @@ def _migrate_index(conn: sqlite3.Connection) -> bool:
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(version_sql).fetchone()
-        if row is None or row["value"] in {"3", "4", "5"}:
+        if row is None or row["value"] in {"3", "4", "5", "6"}:
             columns = {column["name"] for column in conn.execute("PRAGMA table_info(files)")}
             if "evidence" not in columns:
                 conn.execute("ALTER TABLE files ADD COLUMN evidence TEXT")
             if "rank_body_offset" not in columns:
                 conn.execute("ALTER TABLE files ADD COLUMN rank_body_offset INTEGER")
+            if row is not None:
+                # Force in-place re-projection of derived status (broken-evidence,
+                # closed-without-successor) on next sync_index without triggering
+                # ON DELETE CASCADE on cached embeddings.
+                conn.execute("UPDATE files SET rank_body_offset = NULL")
             conn.execute(
                 """
                 INSERT INTO meta (key, value) VALUES ('schema_version', ?)

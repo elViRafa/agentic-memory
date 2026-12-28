@@ -357,3 +357,195 @@ def test_write_and_drop_dont_discard_exclusion(project):
     meta = read_memory_store(project, KEY)["metadata"]
     assert (meta["evidence_status"], meta["review_status"]) == ("broken-evidence", "dropped")
     assert not keyword_search(project, CLAIM)
+
+
+def test_v6_index_migrates_to_v7_and_reprojects_broken_evidence_status(project):
+    import sqlite3
+
+    from memory_fabric.paths import local_memory_dir
+
+    seed(project, "review_status: pending\nevidence_status: broken-evidence", ["lost.py"])
+    seed(project, "closed_at: 2026-01-01", key="decisions/closed-flight")
+    conn = index.sync_index(project)
+    assert conn is not None
+    index.close_quietly(conn)
+
+    db_path = index.index_db_path(local_memory_dir(project))
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        with raw_conn:
+            raw_conn.execute(
+                "UPDATE files SET review_status = 'pending' WHERE store_path = ?", (KEY,)
+            )
+            raw_conn.execute(
+                "UPDATE files SET review_status = '' WHERE store_path = ?",
+                ("decisions/closed-flight",),
+            )
+            raw_conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+    finally:
+        raw_conn.close()
+
+    hits = keyword_search(project, CLAIM)
+    assert all(CLAIM not in hit["snippet"] for hit in hits)
+    assert all(hit["store_path"] != KEY for hit in hits)
+    assert context_for_task(project, CLAIM)["retrieval_status"] != "matched"
+
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        version = raw_conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()[0]
+        assert version == "7"
+        rows = {
+            row[0]: (row[1], row[2])
+            for row in raw_conn.execute(
+                "SELECT store_path, review_status, rank_body_offset FROM files"
+            )
+        }
+        assert rows[KEY][0] == "broken-evidence"
+        assert rows[KEY][1] is not None
+        assert rows["decisions/closed-flight"][0] == "closed-without-successor"
+        assert rows["decisions/closed-flight"][1] is not None
+    finally:
+        raw_conn.close()
+
+
+def test_v6_index_migration_preserves_cached_embeddings(project):
+    import sqlite3
+    import struct
+
+    from memory_fabric.paths import local_memory_dir
+
+    seed(project, key=KEY)
+    conn = index.sync_index(project)
+    assert conn is not None
+    relpath, digest = conn.execute("SELECT relpath, content_hash FROM files").fetchone()
+    index.close_quietly(conn)
+
+    db_path = index.index_db_path(local_memory_dir(project))
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        with raw_conn:
+            raw_conn.execute(
+                "INSERT INTO embeddings (path, model, content_hash, dim, vector) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (relpath, "fixture-v6", digest, 2, struct.pack("<2f", 1.0, 0.0)),
+            )
+            raw_conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+    finally:
+        raw_conn.close()
+
+    conn = index.sync_index(project)
+    assert conn is not None
+    try:
+        assert (
+            conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "7"
+        )
+        assert conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0] == 1
+        assert conn.execute("SELECT rank_body_offset FROM files").fetchone()[0] is not None
+    finally:
+        index.close_quietly(conn)
+
+
+def test_v6_index_migration_resumes_after_interrupted_sync(project, monkeypatch):
+    import sqlite3
+
+    from memory_fabric.paths import local_memory_dir
+
+    seed(project, "review_status: pending\nevidence_status: broken-evidence", ["lost.py"])
+    conn = index.sync_index(project)
+    assert conn is not None
+    index.close_quietly(conn)
+
+    db_path = index.index_db_path(local_memory_dir(project))
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        with raw_conn:
+            raw_conn.execute(
+                "UPDATE files SET review_status = 'pending' WHERE store_path = ?", (KEY,)
+            )
+            raw_conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+    finally:
+        raw_conn.close()
+
+    def fail_walk(_memory_dir):
+        raise OSError("simulated permission failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(index, "_file_mtimes", fail_walk)
+        assert index.sync_index(project) is None
+
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        assert (
+            raw_conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+            == "7"
+        )
+        assert (
+            raw_conn.execute(
+                "SELECT rank_body_offset FROM files WHERE store_path = ?", (KEY,)
+            ).fetchone()[0]
+            is None
+        )
+    finally:
+        raw_conn.close()
+
+    conn = index.sync_index(project)
+    assert conn is not None
+    try:
+        status, offset = conn.execute(
+            "SELECT review_status, rank_body_offset FROM files WHERE store_path = ?", (KEY,)
+        ).fetchone()
+        assert status == "broken-evidence"
+        assert offset is not None
+    finally:
+        index.close_quietly(conn)
+
+
+def test_invalidate_view_handles_eof_frontmatter_and_malformed_delimiter(tmp_path, monkeypatch):
+    from memory_fabric.storage import verify
+
+    root = tmp_path / "vault"
+    store = root / "memory-store" / "architecture"
+    store.mkdir(parents=True)
+    src = store / "flight.md"
+    src.write_text(dump_frontmatter({"title": CLAIM, "evidence": ["gone.py"]}, CLAIM), "utf-8")
+
+    # Generated view whose closing frontmatter delimiter sits at EOF with no trailing newline.
+    # parse_frontmatter rejects it with FrontmatterError; verify_evidence must degrade safely.
+    view = root / "architecture.md"
+    view.write_text("---\ngenerated: true\n---", encoding="utf-8")
+
+    result = verify_evidence(str(tmp_path), memory_dir=root)
+    assert not result["ok"]
+    assert any("Unable to invalidate architecture.md" in w for w in result["warnings"])
+
+    # Direct _invalidate_views path when frontmatter metadata parses as generated
+    # but raw content ends at "\n---" (no trailing newline).
+    real_parse = verify.parse_frontmatter
+
+    def parse_eof_stub(text):
+        if text == "---\ngenerated: true\n---":
+            return {"generated": True}, ""
+        if "no closing delimiter" in text:
+            return {"generated": True}, ""
+        return real_parse(text)
+
+    monkeypatch.setattr(verify, "parse_frontmatter", parse_eof_stub)
+    eof_warnings: list[str] = []
+    eof_failed = verify._invalidate_views(
+        root, ["store/architecture/flight"], eof_warnings, {"store/architecture/flight": src}
+    )
+    assert eof_failed is False
+    meta, _ = real_parse(view.read_text(encoding="utf-8"))
+    assert meta["evidence_pending_rebuild"] is True
+
+    # Malformed raw view lacking closing frontmatter delimiter degrades safely without ValueError.
+    broken_view = root / "broken.md"
+    broken_view.write_text("---\ngenerated: true\nno closing delimiter", encoding="utf-8")
+    warnings: list[str] = []
+    failed = verify._invalidate_views(
+        root, ["store/broken/item"], warnings, {"store/broken/item": src}
+    )
+    assert failed is True
+    assert any("Unable to invalidate broken.md" in w for w in warnings)

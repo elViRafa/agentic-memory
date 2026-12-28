@@ -435,8 +435,10 @@ development builds may report the same version.
 1. Pause clients, scheduled jobs and hooks. Save a complete restorable baseline
    of the store, source revision, configuration and installations.
 2. Upgrade CLI, MCP servers and library consumers together. Restart long-lived
-   processes. Rebuild the derived index with the new build. From the project
-   root, with clients stopped, run
+   processes. On first open, the derived SQLite index automatically migrates to
+   schema v7 and re-projects existing rows in place (preserving cached
+   embeddings). For forced rebuilds or rollback recovery with clients stopped,
+   run
    `python -c "from memory_fabric.storage.index import delete_index; delete_index('.')"`.
    The next indexed request repopulates it.
 3. Inspect `ai-memory verify`, then apply reviewed findings. Resolve unreadable

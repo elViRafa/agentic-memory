@@ -211,10 +211,16 @@ def _invalidate_views(
                     elif meta.get("store_fingerprint") == category_fingerprint(store, path.stem):
                         continue
                 # Keep the view body intact, including pending edits and whitespace.
-                header, body = raw.split("\n---\n", 1)
-                _replace_text(path, header + "\nevidence_pending_rebuild: true\n---\n" + body)
+                if "\n---\n" in raw:
+                    header, body = raw.split("\n---\n", 1)
+                    updated = header + "\nevidence_pending_rebuild: true\n---\n" + body
+                elif raw.endswith("\n---"):
+                    updated = raw[:-4] + "\nevidence_pending_rebuild: true\n---\n"
+                else:
+                    raise FrontmatterError("Missing closing frontmatter delimiter")
+                _replace_text(path, updated)
                 warnings.append(f"Withholding {path.name} pending a Dream rebuild.")
-        except (OSError, UnicodeDecodeError, FrontmatterError) as exc:
+        except (OSError, UnicodeDecodeError, FrontmatterError, ValueError) as exc:
             failed = True
             warnings.append(f"Unable to invalidate {path.name}. Rebuild before use: {exc}")
     return failed
