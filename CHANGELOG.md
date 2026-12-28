@@ -8,6 +8,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-28
+
+> **Coordinated Upgrade Required**
+>
+> All CLI, MCP server, hook, and library consumers sharing a `.ai-memory/` store
+> **must upgrade together** and restart long-lived processes.
+>
+> - Older (`< 1.9.0`) readers ignore `evidence_status: broken-evidence` and
+>   `evidence_pending_rebuild: true` in Markdown, so they can still serve excluded
+>   claims.
+> - Older writers can overwrite explicit owner review decisions (`pending`,
+>   `promoted`, `dropped`, `current`, `custom`).
+> - Older Dream runs can republish excluded claims into generated views visible
+>   to newer readers.
+> - Derived SQLite indexes automatically migrate from **schema v6 → v7** in place
+>   on first open (preserving cached semantic embeddings), and older v6 binaries
+>   decline to mutate a v7 database.
+>
+> **Upgrade / Rollback steps:** (1) pause clients, scheduled jobs, and hooks and
+> save a complete restorable baseline; (2) upgrade every CLI/MCP/library
+> consumer together and restart long-lived processes; (3) run `ai-memory verify`,
+> apply reviewed findings (`--apply`), preview and apply Dream, and inspect
+> generated maps; (4) on downgrade, reconcile intervening edits and restore a
+> complete compatible baseline (a Dream snapshot rollback is an overlay and can
+> leave later additions in place). See `README.md` → **Upgrade and rollback**.
+
+### Added
+
+- **Separate verifier exclusion (`evidence_status: broken-evidence`).** When an
+  owner review occupies `review_status`, verification records broken-evidence
+  exclusions separately without discarding owner decisions.
+- **Generated-view invalidation (`evidence_pending_rebuild: true`).** Applied
+  verification marks affected generated maps and indexes until Dream rebuilds
+  them, and retries incomplete invalidations.
+- **Timestamp-only closure projection (`closed-without-successor`).** Notes with
+  `closed_at` and no `superseded_by` emit a labeled historical pointer instead of
+  current guidance.
+- **SQLite index schema v7 in-place migration.** Upgrading from v3–v6 clears
+  `rank_body_offset` to force full status re-projection (`broken-evidence`,
+  `closed-without-successor`) without triggering `ON DELETE CASCADE` on cached
+  semantic embeddings. Interrupted migrations remain resumable on retry.
+- **Canonical read references & verified recovery.** Search hits include `cwd`
+  and `store_path`; task packs add `store_references`; missing reads return up
+  to 3 current same-project `suggestions` with `retry_from` verification.
+- **Budget-limited recovery metadata.** Task packs expose
+  `mandatory_steering_tokens` and `suggested_retry_budget` for `budget_limited`
+  responses.
+- **Explicit evaluation gates & coverage.** Evaluation adds `blocking_reasons`,
+  `advisories`, and `coverage.{evidence,retrieval}` (counts of `resolved`,
+  `broken`, `skipped`, and `untested`). Critical broken evidence and failed
+  required fixtures block even at a rounded score of 100.
+- **Bilingual fallback & bounded recovery.** Preserves literal candidates in
+  Portuguese/accented fallback searches and admits a bounded second pool of
+  named candidates on capped fallback scans.
+
+### Changed
+
+- Dream aging preserves owner review and evidence state instead of overwriting
+  `review_status` with `stale`.
+- `ai-memory verify` defaults to read-only checks unless `--apply` is passed.
+- Missing `evidence` fields are treated as untested rather than implicitly
+  clearing exclusions; withdrawal requires an explicit `evidence: []`.
+- Review promotion carries citations and rejects marked, retired, closed, or
+  conflicting destinations.
+- High-priority count ≥ 24 alone is advisory unless `--strict-priority-count` is
+  enabled; high-priority share ≥ 50% (in stores with ≥ 8 notes) still blocks.
+
+### Fixed
+
+- Hand-edited invalidated generated maps are withheld in place rather than
+  destroyed by auto-refresh or folded back into eligible notes by Dream.
+- Live steering routing, `context: false` directives, and deleted cached notes
+  are honored across consolidated startup caches.
+- Filesystem safety guards report unreadable subtrees, abort partial index
+  deletions, reject hard-linked flat/map/index targets, exclude ignored
+  subtrees from successor lookup, and apply Windows case-insensitive reserved
+  filename checks.
+- `_invalidate_views` handles EOF `\n---` frontmatter and catches `ValueError`
+  instead of crashing `verify_evidence`.
+- Windows reparse-tag guards in `_shared.py` use `sys.platform == "win32"` so
+  Linux `mypy` narrows platform attributes cleanly.
+
 ## [1.8.1] — 2026-12-14
 
 ### Added

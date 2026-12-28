@@ -1,3 +1,26 @@
+## 2026-12-28 08:25 - Release Memory Fabric v1.9.0
+
+**What was implemented:**
+- Bumped package version from `1.8.1` to `1.9.0` across all 4 synchronized sources (`version.py`, `README.md`, `ROADMAP.md`, `server.json`) verified by `tests/test_version_truth.py`.
+- Added the `## [1.9.0] — 2026-12-28` entry to `CHANGELOG.md` with an explicit **Coordinated Upgrade Required** warning covering mixed-version reader/writer hazards, automatic SQLite schema v6 → v7 in-place migration, and upgrade/rollback steps.
+
+**Core files affected:**
+- `src/memory_fabric/version.py` — `__version__ = "1.9.0"`.
+- `README.md` — Updated status header to `**v1.9.0`.
+- `ROADMAP.md` — Updated current version header and added v1.9.0 shipped summary.
+- `server.json` — Updated `version`, `packages[0].version`, and `--from memory-fabric[mcp]==1.9.0`.
+- `CHANGELOG.md` — Added `1.9.0` release notes and coordinated-upgrade warning.
+
+**Key changes:**
+- Synchronized package identity for `v1.9.0` release tag, PyPI wheel, `.mcpb` bundle, and MCP Registry entry.
+- Documented why every client/CLI/hook sharing a store must upgrade together despite automatic SQLite schema v7 migration.
+
+**Status & Testing:**
+- Pending Gate 2 verification (`test_version_truth.py`, static checks, clean wheel build/smoke test, and release PR CI).
+
+**Notes / Next steps (optional):**
+- After merge to `main`, trigger `.github/workflows/release.yml` to publish `v1.9.0` and run Gate 3 local upgrade + sibling disposable-copy pilots.
+
 ## 2026-12-28 07:55 - Bump derived index schema to v7 and harden view invalidation
 
 **What was implemented:**
